@@ -69,10 +69,10 @@ index a884d5b..c5dc7c2 100644
      }
 diff --git a/app/src/main/java/org/torproject/android/timer/Plant3DView.kt b/app/src/main/java/org/torproject/android/timer/Plant3DView.kt
 new file mode 100644
-index 0000000..5b6eb97
+index 0000000..e0b4fbd
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/Plant3DView.kt
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,610 @@
 +package org.torproject.android.timer
 +
 +import android.annotation.SuppressLint
@@ -107,7 +107,14 @@ index 0000000..5b6eb97
 +    /** Growth from 0 (seed) to 1 (flowering). */
 +    var progress = 0f
 +    var withered = false
++        set(v) {
++            if (v && !field) witherStart = time
++            field = v
++        }
 +    var animateGrowth = true
++
++    /** When the plant started withering (internal clock); the change plays over a few seconds. */
++    private var witherStart = 0f
 +
 +    private val d = resources.displayMetrics.density
 +    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -437,16 +444,19 @@ index 0000000..5b6eb97
 +        return V(x, y, z)
 +    }
 +
++    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
++
 +    private fun buildPlant(behind: ArrayList<Op>, front: ArrayList<Op>) {
 +        val p = progress.coerceIn(0f, 1f)
-+        val dead = withered
++        // 0 = healthy, 1 = fully withered; animates from the moment it started withering
++        val w = if (withered) ((time - witherStart) / 2.4f).coerceIn(0f, 1f) else 0f
 +        val rimY = potH
 +
 +        fun add(depth: Float, minY: Float, draw: () -> Unit) {
 +            if (depth > 0.15f && minY < rimY + 0.05f) behind.add(Op(depth, draw)) else front.add(Op(depth, draw))
 +        }
 +
-+        if (p <= 0.001f && !dead) {
++        if (p <= 0.001f && !withered) {
 +            // Seed resting on the soil
 +            val z = project(0f, soilY + 0.04f, 0f)
 +            val sx = out[0]
@@ -462,19 +472,20 @@ index 0000000..5b6eb97
 +            return
 +        }
 +
-+        val grown = if (dead) max(p, 0.55f) else p
++        // A withered plant keeps the size it had reached (even a tiny sprout)
++        val grown = if (withered) max(p, 0.07f) else p
 +        val height = 0.3f + 1.75f * ease(grown)
-+        val sway = if (dead || !animateGrowth) 0f else 0.06f * sin(time * 1.4f)
-+        val bend = if (dead) 0.9f else 0f
++        val sway = if (withered || !animateGrowth) 0f else 0.06f * sin(time * 1.4f)
++        val bend = 0.9f * w * (0.4f + 0.6f * grown)
 +
-+        val stemGreen = if (dead) 0xFF7D6A55.toInt() else 0xFF3E8E41.toInt()
-+        val stemLight = if (dead) 0xFFA48E74.toInt() else 0xFF7CC47F.toInt()
-+        val leafDark = if (dead) 0xFF6D5A45.toInt() else 0xFF1F6B2E.toInt()
-+        val leafLight = if (dead) 0xFFB89B72.toInt() else 0xFF8BD67A.toInt()
++        val stemGreen = mix(0xFF3E8E41.toInt(), 0xFF7D6A55.toInt(), w)
++        val stemLight = mix(0xFF7CC47F.toInt(), 0xFFA48E74.toInt(), w)
++        val leafDark = mix(0xFF1F6B2E.toInt(), 0xFF6D5A45.toInt(), w)
++        val leafLight = mix(0xFF8BD67A.toInt(), 0xFFB89B72.toInt(), w)
 +
 +        // Stem as short segments so leaves can sit in front of or behind it
 +        val stemSteps = 14
-+        val stemTopT = if (dead) 0.85f else 1f
++        val stemTopT = lerp(1f, 0.85f, w)
 +        for (i in 0 until stemSteps) {
 +            val t0 = i / stemSteps.toFloat() * stemTopT
 +            val t1 = (i + 1) / stemSteps.toFloat() * stemTopT
@@ -486,69 +497,81 @@ index 0000000..5b6eb97
 +            val zb = project(b.x, b.y, b.z)
 +            val bx = out[0]
 +            val by = out[1]
-+            val w = unit * (0.085f - 0.045f * t0)
++            val sw = unit * (0.085f - 0.045f * t0) * lerp(1f, 0.8f, w)
 +            add((za + zb) / 2f, min(a.y, b.y)) {
 +                stroke.shader = null
-+                stroke.strokeWidth = w
++                stroke.strokeWidth = sw
 +                stroke.color = stemGreen
 +                cv.drawLine(ax, ay, bx, by, stroke)
-+                stroke.strokeWidth = w * 0.35f
++                stroke.strokeWidth = sw * 0.35f
 +                stroke.color = stemLight
-+                cv.drawLine(ax - w * 0.22f, ay, bx - w * 0.22f, by, stroke)
++                cv.drawLine(ax - sw * 0.22f, ay, bx - sw * 0.22f, by, stroke)
 +            }
 +        }
 +
-+        // Leaves in opposite pairs, each pair turned 90 degrees from the one below
++        // Leaves in opposite pairs, each pair turned 90 degrees from the one below.
++        // The leaves that existed at this growth stage are the ones that wither.
 +        val nodes = 7
 +        for (j in 0 until nodes) {
 +            val appear = 0.03f + 0.11f * j
-+            val scale = if (dead) (if (grown > appear) 1f else 0f) else ((p - appear) / 0.16f).coerceIn(0f, 1f)
++            val scale = ((grown - appear) / 0.16f).coerceIn(0f, 1f)
 +            if (scale <= 0f) continue
 +            val f = 0.14f + 0.12f * j
 +            val t = (f / 0.92f).coerceAtMost(0.95f) * stemTopT
 +            val base = stemPoint(t, height, bend, sway)
 +            for (k in 0..1) {
++                // Lowest leaves drop first as the plant withers
++                val dropOrder = (j * 2 + k) / (nodes * 2f)
++                if (w > 0.75f && dropOrder < (w - 0.75f) * 2.4f) continue
 +                val az = j * 1.5708f + k * PI.toFloat() + 0.4f + j * 0.25f
-+                val el = if (dead) -0.6f - 0.12f * ((j + k) % 3) else 0.32f + 0.3f * f
-+                val length = (1.0f - 0.42f * f) * ease(scale)
-+                val width = length * 0.42f
-+                addLeaf(add = ::add, bx = base.x, by = base.y, bz = base.z, az = az, el = el,
-+                    length = length, width = width, droop = if (dead) 0.25f else 0.34f,
++                val aliveEl = 0.32f + 0.3f * f
++                val deadEl = -0.6f - 0.12f * ((j + k) % 3)
++                val length = (1.0f - 0.42f * f) * ease(scale) * lerp(1f, 0.85f, w)
++                addLeaf(add = ::add, bx = base.x, by = base.y, bz = base.z, az = az, el = lerp(aliveEl, deadEl, w),
++                    length = length, width = length * lerp(0.42f, 0.3f, w), droop = lerp(0.34f, 0.25f, w),
 +                    dark = leafDark, light = leafLight,
-+                    flutter = if (dead) 0f else 0.05f * sin(time * 2.1f + j + k * 1.7f))
++                    flutter = if (withered) 0f else 0.05f * sin(time * 2.1f + j + k * 1.7f))
 +            }
 +        }
 +
-+        // Bud and flower
-+        if (!dead && p > 0.82f) {
++        // Bud and flower (a withered flower hangs its head and turns brown)
++        if (grown > 0.82f) {
 +            val top = stemPoint(stemTopT, height, bend, sway)
-+            val bloom = ((p - 0.82f) / 0.18f).coerceIn(0f, 1f)
++            val bloom = ((grown - 0.82f) / 0.18f).coerceIn(0f, 1f)
 +            if (bloom < 1f) {
 +                val z = project(top.x, top.y + 0.05f, top.z)
 +                val sx = out[0]
 +                val sy = out[1]
 +                val r = unit * (0.07f + 0.06f * bloom)
++                val c1 = mix(0xFFFFC1A8.toInt(), 0xFFB89B72.toInt(), w)
++                val c2 = mix(0xFFD6604D.toInt(), 0xFF6D5A45.toInt(), w)
 +                add(z - 0.01f, top.y) {
-+                    fill.shader = RadialGradient(sx - r * 0.3f, sy - r * 0.4f, r * 1.4f, 0xFFFFC1A8.toInt(), 0xFFD6604D.toInt(), Shader.TileMode.CLAMP)
++                    fill.shader = RadialGradient(sx - r * 0.3f, sy - r * 0.4f, r * 1.4f, c1, c2, Shader.TileMode.CLAMP)
 +                    cv.drawCircle(sx, sy, r, fill)
 +                    fill.shader = null
 +                }
 +            } else {
 +                val petals = 10
++                val petalDark = mix(0xFFD65A6F.toInt(), 0xFF7A5C48.toInt(), w)
++                val petalLight = mix(0xFFFFC7D1.toInt(), 0xFFC4A584.toInt(), w)
 +                for (k in 0 until petals) {
++                    if (w > 0.6f && k % 3 == 0) continue
 +                    val layer = k % 2
-+                    val az = k * (2f * PI.toFloat() / petals) + layer * 0.3f + time * 0.05f
++                    val az = k * (2f * PI.toFloat() / petals) + layer * 0.3f + (if (withered) 0f else time * 0.05f)
++                    val el = lerp(if (layer == 0) 0.35f else 0.75f, -0.9f, w)
 +                    addLeaf(add = ::add, bx = top.x, by = top.y + 0.02f, bz = top.z, az = az,
-+                        el = if (layer == 0) 0.35f else 0.75f, length = if (layer == 0) 0.5f else 0.38f,
-+                        width = 0.22f, droop = 0.15f, dark = 0xFFD65A6F.toInt(), light = 0xFFFFC7D1.toInt(),
++                        el = el, length = (if (layer == 0) 0.5f else 0.38f) * lerp(1f, 0.75f, w),
++                        width = 0.22f, droop = 0.15f, dark = petalDark, light = petalLight,
 +                        flutter = 0f, petal = true)
 +                }
 +                val z = project(top.x, top.y + 0.08f, top.z)
 +                val sx = out[0]
 +                val sy = out[1]
 +                val r = unit * 0.11f
++                val c1 = mix(0xFFFFF59D.toInt(), 0xFFA1887F.toInt(), w)
++                val c2 = mix(0xFFF9A825.toInt(), 0xFF5D4037.toInt(), w)
 +                add(z - 0.2f, top.y) {
-+                    fill.shader = RadialGradient(sx - r * 0.3f, sy - r * 0.3f, r * 1.3f, 0xFFFFF59D.toInt(), 0xFFF9A825.toInt(), Shader.TileMode.CLAMP)
++                    fill.shader = RadialGradient(sx - r * 0.3f, sy - r * 0.3f, r * 1.3f, c1, c2, Shader.TileMode.CLAMP)
 +                    cv.save()
 +                    cv.scale(1f, 0.75f, sx, sy)
 +                    cv.drawCircle(sx, sy, r, fill)
@@ -558,24 +581,24 @@ index 0000000..5b6eb97
 +            }
 +        }
 +
-+        // Fallen leaves on the soil when withered
-+        if (dead) {
-+            val fallen = floatArrayOf(0.5f, 0.8f, 0.55f, 3.1f, 0.4f, 4.9f)
-+            var j = 0
-+            while (j < fallen.size) {
-+                val r = fallen[j] * (potTopR - wallIn)
-+                val a = fallen[j + 1]
++        // Fallen leaves and petals pile up on the soil as it withers
++        if (w > 0.5f) {
++            val pile = floatArrayOf(0.5f, 0.8f, 0.55f, 3.1f, 0.4f, 4.9f, 0.65f, 2.0f, 0.3f, 5.8f)
++            val count = ((w - 0.5f) * 2f * (pile.size / 2) * (0.4f + 0.6f * grown)).toInt().coerceAtMost(pile.size / 2)
++            for (j in 0 until count) {
++                val r = pile[j * 2] * (potTopR - wallIn)
++                val a = pile[j * 2 + 1]
 +                val z = project(r * cos(a), soilY + 0.01f, r * sin(a))
 +                val sx = out[0]
 +                val sy = out[1]
++                val color = if (j % 3 == 2 && grown > 0.9f) 0xFF9C6B5A.toInt() else 0xFF8D6E4F.toInt()
 +                add(z + 0.05f, soilY) {
-+                    fill.color = 0xFF8D6E4F.toInt()
++                    fill.color = color
 +                    cv.save()
 +                    cv.rotate(a * 40f, sx, sy)
 +                    cv.drawOval(sx - unit * 0.12f, sy - unit * 0.035f, sx + unit * 0.12f, sy + unit * 0.035f, fill)
 +                    cv.restore()
 +                }
-+                j += 2
 +            }
 +        }
 +    }
@@ -662,10 +685,10 @@ index 0000000..5b6eb97
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/PomodoroAlarmReceiver.kt b/app/src/main/java/org/torproject/android/timer/PomodoroAlarmReceiver.kt
 new file mode 100644
-index 0000000..6ae1e37
+index 0000000..8be71d1
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/PomodoroAlarmReceiver.kt
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,152 @@
 +package org.torproject.android.timer
 +
 +import android.Manifest
@@ -687,10 +710,18 @@ index 0000000..6ae1e37
 +/** Fires when a pomodoro phase ends while the timer screen is not visible. */
 +class PomodoroAlarmReceiver : BroadcastReceiver() {
 +    override fun onReceive(context: Context, intent: Intent) {
++        // While the screen is open it advances the timer itself.
 +        if (TimerActivity.visible) return
-+        TimerNotifier.cancelRunning(context)
-+        val phase = intent.getIntExtra(EXTRA_PHASE, Phase.FOCUS)
-+        val title = if (phase == Phase.FOCUS) "집중 끝! 잠깐 쉬어요" else "휴식 끝! 다시 집중해요"
++        val store = StudyStore(context)
++        val finished = PomodoroEngine.advance(context, store, System.currentTimeMillis(), foreground = false)
++        PomodoroEngine.syncNotification(context, store)
++        if (finished.isEmpty()) return
++        val breakRunning = store.pomoPhase != Phase.IDLE && store.pomoPhase != Phase.FOCUS && !store.pomoPaused
++        val title = if (finished.last() == Phase.FOCUS) {
++            if (breakRunning) "집중 끝! 휴식이 시작됐어요" else "집중 끝! 앱에서 휴식을 시작하세요"
++        } else {
++            "휴식 끝! 앱을 열어 다시 집중해요"
++        }
 +        TimerNotifier.show(context, title)
 +    }
 +
@@ -810,12 +841,223 @@ index 0000000..6ae1e37
 +        }
 +    }
 +}
+diff --git a/app/src/main/java/org/torproject/android/timer/PomodoroEngine.kt b/app/src/main/java/org/torproject/android/timer/PomodoroEngine.kt
+new file mode 100644
+index 0000000..018a78b
+--- /dev/null
++++ b/app/src/main/java/org/torproject/android/timer/PomodoroEngine.kt
+@@ -0,0 +1,205 @@
++package org.torproject.android.timer
++
++import android.content.Context
++
++/**
++ * The pomodoro state machine, shared by the screen and the background alarm so
++ * phases advance at the right moment whether or not the app is open.
++ *
++ * Rules:
++ * - A focus phase that ends on its own counts as a completed pomodoro and records study time.
++ * - With auto start on, the break starts right when focus ends (even in the background).
++ * - A new focus phase only auto-starts while the app is open; otherwise it waits, ready.
++ * - When catching up after a long time away, focus never starts in the past.
++ */
++object PomodoroEngine {
++
++    private const val LIVE_WINDOW = 90_000L
++
++    fun remaining(store: StudyStore, now: Long): Long = when {
++        store.pomoPhase == Phase.IDLE -> store.phaseLengthMs(Phase.FOCUS)
++        store.pomoPaused -> store.pomoRemaining
++        else -> (store.pomoEndAt - now).coerceAtLeast(0L)
++    }
++
++    fun length(store: StudyStore): Long =
++        if (store.pomoPhase == Phase.IDLE) store.phaseLengthMs(Phase.FOCUS) else store.pomoLen.coerceAtLeast(1L)
++
++    /** How far the current phase has gone, 0..1. */
++    fun fraction(store: StudyStore, now: Long): Float {
++        if (store.pomoPhase == Phase.IDLE) return 0f
++        val len = length(store)
++        return ((len - remaining(store, now)).toFloat() / len).coerceIn(0f, 1f)
++    }
++
++    /** Whether the current phase is waiting at its full length (nothing done yet). */
++    fun isReady(store: StudyStore): Boolean =
++        store.pomoPhase != Phase.IDLE && store.pomoPaused && store.pomoRemaining >= store.pomoLen
++
++    private fun begin(context: Context, store: StudyStore, phase: Int, startAt: Long, run: Boolean) {
++        val len = store.phaseLengthMs(phase)
++        store.pomoPhase = phase
++        store.pomoLen = len
++        if (run) {
++            store.pomoPaused = false
++            store.pomoEndAt = startAt + len
++            store.pomoFocusStart = if (phase == Phase.FOCUS) startAt else 0L
++            PomodoroAlarmReceiver.schedule(context, startAt + len, phase)
++        } else {
++            store.pomoPaused = true
++            store.pomoRemaining = len
++            store.pomoFocusStart = 0L
++        }
++    }
++
++    /** Ends the current phase at [endAt] and sets up the next one. */
++    private fun finish(context: Context, store: StudyStore, endAt: Long, natural: Boolean, focusMayRun: Boolean) {
++        val phase = store.pomoPhase
++        PomodoroAlarmReceiver.cancel(context)
++        if (phase == Phase.FOCUS) {
++            val grown = if (natural) 1f else fraction(store, endAt)
++            val fs = store.pomoFocusStart
++            if (fs > 0L) store.addSession(store.pomoSubjectId, fs, endAt)
++            store.pomoFocusStart = 0L
++            store.lastPlantProgress = grown
++            // A skipped focus still moves along the set; only finished ones count as pomodoros
++            store.pomoCycle = store.pomoCycle + 1
++            if (natural) store.incPomo(store.dayKey(endAt))
++            val next = if (store.pomoCycle % store.longEvery.coerceAtLeast(1) == 0) Phase.LONG else Phase.SHORT
++            begin(context, store, next, endAt, run = natural && store.autoStart)
++        } else {
++            begin(context, store, Phase.FOCUS, endAt, run = natural && store.autoStart && focusMayRun)
++        }
++    }
++
++    /**
++     * Moves through every phase whose time is up. [foreground] is true when the screen is open.
++     * Returns the phases that finished, oldest first.
++     */
++    fun advance(context: Context, store: StudyStore, now: Long, foreground: Boolean): List<Int> {
++        val finished = ArrayList<Int>()
++        var guard = 0
++        while (store.pomoPhase != Phase.IDLE && !store.pomoPaused && now >= store.pomoEndAt && guard < 50) {
++            guard++
++            val endAt = store.pomoEndAt
++            finished.add(store.pomoPhase)
++            finish(context, store, endAt, natural = true, focusMayRun = foreground && now - endAt < LIVE_WINDOW)
++        }
++        return finished
++    }
++
++    fun start(context: Context, store: StudyStore, subjectId: Long, now: Long) {
++        store.pomoSubjectId = subjectId
++        store.pomoCycle = 0
++        store.plantWithered = false
++        store.lastPlantProgress = 0f
++        begin(context, store, Phase.FOCUS, now, run = true)
++    }
++
++    /** Start/pause/resume. [subjectId] is used when a focus phase is started fresh. */
++    fun toggle(context: Context, store: StudyStore, now: Long, subjectId: Long) {
++        val phase = store.pomoPhase
++        when {
++            phase == Phase.IDLE -> start(context, store, subjectId, now)
++            store.pomoPaused -> {
++                if (phase == Phase.FOCUS && isReady(store)) {
++                    store.pomoSubjectId = subjectId
++                    store.plantWithered = false
++                }
++                val rem = store.pomoRemaining
++                store.pomoPaused = false
++                store.pomoEndAt = now + rem
++                store.pomoFocusStart = if (phase == Phase.FOCUS) now else 0L
++                PomodoroAlarmReceiver.schedule(context, now + rem, phase)
++            }
++            else -> {
++                store.pomoRemaining = (store.pomoEndAt - now).coerceAtLeast(0L)
++                store.pomoPaused = true
++                if (phase == Phase.FOCUS && store.pomoFocusStart > 0L) {
++                    store.addSession(store.pomoSubjectId, store.pomoFocusStart, now)
++                }
++                store.pomoFocusStart = 0L
++                PomodoroAlarmReceiver.cancel(context)
++            }
++        }
++    }
++
++    /** Skips to the next phase. A skipped focus does not count as a completed pomodoro. */
++    fun skip(context: Context, store: StudyStore, now: Long) {
++        if (store.pomoPhase == Phase.IDLE) return
++        finish(context, store, now, natural = false, focusMayRun = false)
++    }
++
++    fun stop(context: Context, store: StudyStore, now: Long) {
++        if (store.pomoPhase == Phase.IDLE) return
++        if (store.pomoPhase == Phase.FOCUS && !store.pomoPaused && store.pomoFocusStart > 0L) {
++            store.addSession(store.pomoSubjectId, store.pomoFocusStart, now)
++        }
++        store.pomoFocusStart = 0L
++        store.pomoPhase = Phase.IDLE
++        store.pomoPaused = false
++        store.pomoCycle = 0
++        store.lastPlantProgress = 0f
++        PomodoroAlarmReceiver.cancel(context)
++    }
++
++    /** Adds five minutes to the focus phase; the plant keeps its growth. */
++    fun extend(context: Context, store: StudyStore) {
++        if (store.pomoPhase != Phase.FOCUS) return
++        val extra = 5 * 60_000L
++        store.pomoLen = store.pomoLen + extra
++        if (store.pomoPaused) {
++            store.pomoRemaining = store.pomoRemaining + extra
++        } else {
++            store.pomoEndAt = store.pomoEndAt + extra
++            PomodoroAlarmReceiver.schedule(context, store.pomoEndAt, Phase.FOCUS)
++        }
++    }
++
++    /** Leaving the app during focus: keep the study time, wither the plant at its current stage. */
++    fun wither(context: Context, store: StudyStore, now: Long) {
++        val grown = fraction(store, now)
++        if (store.pomoFocusStart > 0L) store.addSession(store.pomoSubjectId, store.pomoFocusStart, now)
++        store.pomoFocusStart = 0L
++        store.pomoPhase = Phase.IDLE
++        store.pomoPaused = false
++        store.pomoCycle = 0
++        store.lastPlantProgress = 0f
++        store.witherProgress = grown
++        store.plantWithered = true
++        store.witherNotice = true
++        store.incWither(store.dayKey(now))
++        PomodoroAlarmReceiver.cancel(context)
++    }
++
++    /** Ongoing notification with a live clock for the stopwatch or the running phase. */
++    fun syncNotification(context: Context, store: StudyStore) {
++        if (!store.runningNotification) {
++            TimerNotifier.cancelRunning(context)
++            return
++        }
++        when {
++            store.runningSubjectId >= 0 ->
++                TimerNotifier.showRunning(context, "${store.subjectName(store.runningSubjectId)} 공부 중", store.runningStart, false)
++            store.pomoPhase != Phase.IDLE && !store.pomoPaused -> {
++                val title = when (store.pomoPhase) {
++                    Phase.FOCUS -> "${store.subjectName(store.pomoSubjectId)} 집중 중"
++                    Phase.LONG -> "긴 휴식 중"
++                    else -> "휴식 중"
++                }
++                TimerNotifier.showRunning(context, title, store.pomoEndAt, true)
++            }
++            else -> TimerNotifier.cancelRunning(context)
++        }
++    }
++
++    /** Short description of what comes next, for the screen. */
++    fun nextLabel(store: StudyStore): String {
++        val every = store.longEvery.coerceAtLeast(1)
++        return when (store.pomoPhase) {
++            Phase.FOCUS -> if ((store.pomoCycle + 1) % every == 0) "다음: 긴 휴식 ${store.longBreakMin}분" else "다음: 짧은 휴식 ${store.shortBreakMin}분"
++            Phase.SHORT, Phase.LONG -> "다음: 집중 ${store.focusMin}분"
++            else -> "집중 ${store.focusMin}분으로 시작해요"
++        }
++    }
++}
 diff --git a/app/src/main/java/org/torproject/android/timer/StudyStore.kt b/app/src/main/java/org/torproject/android/timer/StudyStore.kt
 new file mode 100644
-index 0000000..7188410
+index 0000000..95b341f
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/StudyStore.kt
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,463 @@
 +package org.torproject.android.timer
 +
 +import android.content.Context
@@ -967,6 +1209,21 @@ index 0000000..7188410
 +    var witherNotice: Boolean
 +        get() = prefs.getBoolean("wither_notice", false)
 +        set(v) = put { putBoolean("wither_notice", v) }
++
++    /** Growth the plant had reached when it withered (0..1). */
++    var witherProgress: Float
++        get() = prefs.getFloat("wither_progress", 0.5f)
++        set(v) = put { putFloat("wither_progress", v) }
++
++    /** Growth the plant reached in the last focus phase, shown during the break. */
++    var lastPlantProgress: Float
++        get() = prefs.getFloat("last_plant_progress", 0f)
++        set(v) = put { putFloat("last_plant_progress", v) }
++
++    /** Length of the current pomodoro phase, including any +5 minute extensions. */
++    var pomoLen: Long
++        get() = prefs.getLong("pomo_len", phaseLengthMs(pomoPhase))
++        set(v) = put { putLong("pomo_len", v) }
 +
 +    fun phaseLengthMs(phase: Int): Long {
 +        val minutes = when (phase) {
@@ -1266,10 +1523,10 @@ index 0000000..7188410
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/StudyViews.kt b/app/src/main/java/org/torproject/android/timer/StudyViews.kt
 new file mode 100644
-index 0000000..e6bf5f7
+index 0000000..8595a39
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/StudyViews.kt
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,293 @@
 +package org.torproject.android.timer
 +
 +import android.content.Context
@@ -1505,12 +1762,70 @@ index 0000000..e6bf5f7
 +        }
 +    }
 +}
++
++/**
++ * One pomodoro set as a strip: focus blocks (wide) and breaks (narrow, the last one long).
++ * Finished parts are filled, the current part fills up as it runs.
++ */
++class CycleView(context: Context) : View(context) {
++    var every = 4
++    var done = 0
++    var phase = Phase.IDLE
++    var fraction = 0f
++
++    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val d = resources.displayMetrics.density
++
++    override fun onDraw(canvas: Canvas) {
++        super.onDraw(canvas)
++        val n = every.coerceAtLeast(1)
++        // segment list: focus i, break i (last break is long)
++        val kinds = ArrayList<Int>()
++        for (i in 0 until n) {
++            kinds.add(Phase.FOCUS)
++            kinds.add(if (i == n - 1) Phase.LONG else Phase.SHORT)
++        }
++        val weights = kinds.map { if (it == Phase.FOCUS) 3f else if (it == Phase.LONG) 2f else 1f }
++        val gap = 4 * d
++        val totalW = width - gap * (kinds.size - 1)
++        val unitW = totalW / weights.sum()
++        val h = height.toFloat()
++        val r = h / 2
++
++        val inSet = done % n
++        val current = when (phase) {
++            Phase.FOCUS -> inSet * 2
++            Phase.SHORT -> ((if (inSet == 0) n else inSet) - 1).coerceAtLeast(0) * 2 + 1
++            Phase.LONG -> n * 2 - 1
++            else -> -1
++        }
++
++        var x = 0f
++        for (i in kinds.indices) {
++            val w = weights[i] * unitW
++            val base = if (kinds[i] == Phase.FOCUS) C_ACCENT else C_WARN
++            paint.color = C_LINE
++            canvas.drawRoundRect(RectF(x, 0f, x + w, h), r, r, paint)
++            val fill = when {
++                current < 0 -> 0f
++                i < current -> 1f
++                i == current -> fraction.coerceIn(0f, 1f)
++                else -> 0f
++            }
++            if (fill > 0f) {
++                paint.color = if (i == current) base else withAlpha(base, 150)
++                canvas.drawRoundRect(RectF(x, 0f, x + maxOf(w * fill, h), h), r, r, paint)
++            }
++            x += w + gap
++        }
++    }
++}
 diff --git a/app/src/main/java/org/torproject/android/timer/TimerActivity.kt b/app/src/main/java/org/torproject/android/timer/TimerActivity.kt
 new file mode 100644
-index 0000000..a29b262
+index 0000000..eb2635d
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/TimerActivity.kt
-@@ -0,0 +1,1758 @@
+@@ -0,0 +1,1774 @@
 +package org.torproject.android.timer
 +
 +import android.Manifest
@@ -1536,6 +1851,7 @@ index 0000000..a29b262
 +import android.view.View
 +import android.view.ViewGroup
 +import android.view.WindowManager
++import android.widget.AdapterView
 +import android.widget.ArrayAdapter
 +import android.widget.CheckBox
 +import android.widget.EditText
@@ -1606,6 +1922,8 @@ index 0000000..a29b262
 +    private var pomoExtendButton: TextView? = null
 +    private var pomoSpinner: Spinner? = null
 +    private var pomoBar: HBarView? = null
++    private var pomoCycleView: CycleView? = null
++    private var pomoNextText: TextView? = null
 +    private var plantView: Plant3DView? = null
 +
 +    // Back button pleading
@@ -1713,7 +2031,7 @@ index 0000000..a29b262
 +            setBackgroundColor(C_CARD)
 +            setPadding(dpi(10), dpi(8), dpi(10), dpi(8))
 +        }
-+        listOf("홈", "뽀모도로", "통계").forEachIndexed { i, label ->
++        listOf("홈", "뽀모도로", "나무", "통계").forEachIndexed { i, label ->
 +            val b = tv(label, 15f, C_SUB, true).apply {
 +                gravity = Gravity.CENTER
 +                setPadding(0, dpi(10), 0, dpi(10))
@@ -1759,6 +2077,8 @@ index 0000000..a29b262
 +
 +    override fun onStart() {
 +        super.onStart()
++        // The background alarm may have saved changes while the screen was closed
++        store = StudyStore(this)
 +        visible = true
 +        openingInternal = false
 +        backCallback.isEnabled = true
@@ -1787,7 +2107,7 @@ index 0000000..a29b262
 +        if (store.focusGuard && !openingInternal && !isChangingConfigurations && interactive &&
 +            store.pomoPhase == Phase.FOCUS && !store.pomoPaused
 +        ) {
-+            witherNow()
++            PomodoroEngine.wither(this, store, System.currentTimeMillis())
 +        }
 +        syncRunningNotification()
 +    }
@@ -1818,7 +2138,8 @@ index 0000000..a29b262
 +        clearViewRefs()
 +        val view = when (index) {
 +            1 -> buildPomo()
-+            2 -> buildStats()
++            2 -> buildTree()
++            3 -> buildStats()
 +            else -> buildHome()
 +        }
 +        content.addView(view, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -1842,6 +2163,8 @@ index 0000000..a29b262
 +        pomoExtendButton = null
 +        pomoSpinner = null
 +        pomoBar = null
++        pomoCycleView = null
++        pomoNextText = null
 +        plantView = null
 +    }
 +
@@ -1860,19 +2183,7 @@ index 0000000..a29b262
 +    }
 +
 +    private fun syncRunningNotification() {
-+        if (!store.runningNotification) {
-+            TimerNotifier.cancelRunning(this)
-+            return
-+        }
-+        when {
-+            store.runningSubjectId >= 0 ->
-+                TimerNotifier.showRunning(this, "${store.subjectName(store.runningSubjectId)} 공부 중", store.runningStart, false)
-+            store.pomoPhase != Phase.IDLE && !store.pomoPaused -> {
-+                val title = if (store.pomoPhase == Phase.FOCUS) "${store.subjectName(store.pomoSubjectId)} 집중 중" else "휴식 중"
-+                TimerNotifier.showRunning(this, title, store.pomoEndAt, true)
-+            }
-+            else -> TimerNotifier.cancelRunning(this)
-+        }
++        PomodoroEngine.syncNotification(this, store)
 +    }
 +
 +    // ================================================================ back button
@@ -2371,8 +2682,14 @@ index 0000000..a29b262
 +        val bar = HBarView(this)
 +        pomoBar = bar
 +        main.addView(bar, lp(dpi(200), dpi(6), 6))
-+        pomoCycleText = tv("", 13f, C_SUB)
-+        main.addView(pomoCycleText, lp(WRAP, WRAP, 10))
++
++        val cycle = CycleView(this)
++        pomoCycleView = cycle
++        main.addView(cycle, lp(MATCH, dpi(10), 16))
++        pomoNextText = tv("", 13f, C_SUB).apply { gravity = Gravity.CENTER }
++        main.addView(pomoNextText, lp(MATCH, WRAP, 6))
++        pomoCycleText = tv("", 12f, C_SUB).apply { gravity = Gravity.CENTER }
++        main.addView(pomoCycleText, lp(MATCH, WRAP, 2))
 +        col.addView(main, lp())
 +
 +        // Controls: stop · start · skip
@@ -2410,8 +2727,19 @@ index 0000000..a29b262
 +            val idx = store.subjects.indexOfFirst { it.id == store.pomoSubjectId }
 +            if (idx >= 0) setSelection(idx)
 +        }
++        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
++            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
++                if (store.subjects.isEmpty()) return
++                if (store.pomoPhase != Phase.FOCUS || PomodoroEngine.isReady(store)) {
++                    store.pomoSubjectId = store.subjects[position.coerceIn(0, store.subjects.size - 1)].id
++                }
++            }
++
++            override fun onNothingSelected(parent: AdapterView<*>?) {}
++        }
 +        pomoSpinner = spinner
 +        col.addView(spinner, lp(top = 8))
++        col.addView(tv("휴식 중에도 다음 집중의 과목을 바꿀 수 있어요.", 12f, C_SUB), lp(top = 6))
 +
 +        col.addView(sectionTitle("설정"), lp(top = 22))
 +        val summary = card().apply { background = pressable(rounded(C_CARD), 16f) }
@@ -2419,10 +2747,10 @@ index 0000000..a29b262
 +        summary.addView(tv("집중 ${store.longEvery}번마다 긴 휴식 · 눌러서 바꾸기", 13f, C_SUB), lp(top = 4))
 +        summary.setOnClickListener { editPomodoro() }
 +        col.addView(summary, lp(top = 8))
-+        col.addView(switchRow("다음 단계 자동 시작", "집중과 휴식이 끝나면 바로 이어서 시작해요", store.autoStart) {
++        col.addView(switchRow("다음 단계 자동 시작", "집중이 끝나면 휴식이 바로 시작되고, 휴식이 끝나면 앱이 열려 있을 때 집중이 이어져요", store.autoStart) {
 +            store.autoStart = it
 +        }, lp(top = 8))
-+        col.addView(switchRow("집중 지킴이", "집중 중에 다른 앱으로 나가면 식물이 시들어요. 화면 끄기는 괜찮아요.", store.focusGuard) {
++        col.addView(switchRow("집중 지킴이", "집중 중에 다른 앱으로 나가면 식물이 그 자리에서 시들어요. 화면 끄기는 괜찮아요.", store.focusGuard) {
 +            store.focusGuard = it
 +        }, lp(top = 8))
 +
@@ -2459,19 +2787,14 @@ index 0000000..a29b262
 +        val clock = pomoClock ?: return
 +        val phase = store.pomoPhase
 +        val paused = store.pomoPaused
-+        val len = store.phaseLengthMs(if (phase == Phase.IDLE) Phase.FOCUS else phase)
-+        val remaining = when {
-+            phase == Phase.IDLE -> len
-+            paused -> store.pomoRemaining
-+            else -> (store.pomoEndAt - now).coerceAtLeast(0L)
-+        }
++        val remaining = PomodoroEngine.remaining(store, now)
++        val frac = PomodoroEngine.fraction(store, now)
 +        clock.text = fmtCountdown(remaining)
-+        val elapsedFrac = if (len > 0) ((len - remaining).toFloat() / len).coerceIn(0f, 1f) else 0f
 +
 +        val (label, color) = when (phase) {
-+            Phase.FOCUS -> (if (paused) "집중 · 멈춤" else "집중 중") to C_ACCENT
-+            Phase.SHORT -> (if (paused) "짧은 휴식 · 대기" else "짧은 휴식") to C_WARN
-+            Phase.LONG -> (if (paused) "긴 휴식 · 대기" else "긴 휴식") to C_WARN
++            Phase.FOCUS -> (if (PomodoroEngine.isReady(store)) "집중 준비" else if (paused) "집중 · 멈춤" else "집중 중") to C_ACCENT
++            Phase.SHORT -> (if (PomodoroEngine.isReady(store)) "짧은 휴식 준비" else if (paused) "짧은 휴식 · 멈춤" else "짧은 휴식") to C_WARN
++            Phase.LONG -> (if (PomodoroEngine.isReady(store)) "긴 휴식 준비" else if (paused) "긴 휴식 · 멈춤" else "긴 휴식") to C_WARN
 +            else -> (if (store.plantWithered) "식물이 시들었어요" else "씨앗을 심을 준비 완료") to C_SUB
 +        }
 +        pomoPhaseText?.text = label
@@ -2479,81 +2802,72 @@ index 0000000..a29b262
 +        pomoPhaseText?.background = rounded(withAlpha(color, 40), 16f)
 +
 +        pomoBar?.let {
-+            it.fraction = if (phase == Phase.IDLE) 0f else elapsedFrac
++            it.fraction = frac
 +            it.color = color
 +            it.invalidate()
 +        }
 +
 +        plantView?.let {
-+            it.withered = phase == Phase.IDLE && store.plantWithered
++            val witheredNow = phase == Phase.IDLE && store.plantWithered
++            it.withered = witheredNow
 +            it.animateGrowth = phase == Phase.FOCUS && !paused
 +            it.progress = when (phase) {
-+                Phase.FOCUS -> elapsedFrac
-+                Phase.SHORT, Phase.LONG -> 1f
-+                else -> if (store.plantWithered) 0.7f else 0f
++                Phase.FOCUS -> frac
++                Phase.SHORT, Phase.LONG -> store.lastPlantProgress
++                else -> if (witheredNow) store.witherProgress else 0f
 +            }
 +        }
 +
++        pomoCycleView?.let {
++            it.every = store.longEvery
++            it.done = store.pomoCycle
++            it.phase = phase
++            it.fraction = frac
++            it.invalidate()
++        }
 +        val every = store.longEvery.coerceAtLeast(1)
-+        val doneInSet = if (phase == Phase.LONG) every else store.pomoCycle % every
-+        val dots = (0 until every).joinToString(" ") { if (it < doneInSet) "●" else "○" }
-+        pomoCycleText?.text = "$dots    오늘 ${store.pomoCount(store.dayKey(now))}회 완료"
++        val position = when (phase) {
++            Phase.FOCUS -> store.pomoCycle % every + 1
++            Phase.SHORT -> (store.pomoCycle % every).coerceAtLeast(1)
++            Phase.LONG -> every
++            else -> 0
++        }
++        pomoNextText?.text = if (phase == Phase.IDLE) PomodoroEngine.nextLabel(store) else "$position / $every 세트 · ${PomodoroEngine.nextLabel(store)}"
++        pomoCycleText?.text = "오늘 완료한 뽀모도로 ${store.pomoCount(store.dayKey(now))}회"
 +
 +        pomoStartButton?.text = when {
 +            phase == Phase.IDLE -> "시작"
 +            !paused -> "일시정지"
-+            store.pomoRemaining >= len -> if (phase == Phase.FOCUS) "집중 시작" else "휴식 시작"
++            PomodoroEngine.isReady(store) -> if (phase == Phase.FOCUS) "집중 시작" else "휴식 시작"
 +            else -> "계속"
 +        }
 +        pomoExtendButton?.visibility = if (phase == Phase.FOCUS) View.VISIBLE else View.GONE
-+        pomoSpinner?.isEnabled = phase == Phase.IDLE
++        // The subject can change whenever no focus is underway
++        pomoSpinner?.isEnabled = phase == Phase.IDLE || phase != Phase.FOCUS || PomodoroEngine.isReady(store)
++    }
++
++    private fun selectedPomoSubject(): Long? {
++        val pos = pomoSpinner?.selectedItemPosition ?: store.subjects.indexOfFirst { it.id == store.pomoSubjectId }
++        if (store.subjects.isEmpty()) return null
++        return store.subjects[pos.coerceIn(0, store.subjects.size - 1)].id
 +    }
 +
 +    private fun pomoCheck(now: Long, feedback: Boolean) {
-+        if (store.pomoPhase != Phase.IDLE && !store.pomoPaused && now >= store.pomoEndAt) {
-+            val finished = store.pomoPhase
-+            completePhase(now, natural = true)
-+            if (feedback) {
-+                TimerNotifier.vibrate(this)
-+                showBanner(if (finished == Phase.FOCUS) "집중 끝! 식물이 다 자랐어요. 잠깐 쉬어요" else "휴식 끝! 다시 집중해볼까요?")
-+            }
-+            syncRunningNotification()
-+            if (tab == 0) updateHome(now)
++        val finished = PomodoroEngine.advance(this, store, now, foreground = true)
++        if (finished.isEmpty()) return
++        if (feedback) {
++            TimerNotifier.vibrate(this)
++            val breakRunning = store.pomoPhase != Phase.FOCUS && store.pomoPhase != Phase.IDLE && !store.pomoPaused
++            showBanner(
++                if (finished.last() == Phase.FOCUS) {
++                    if (breakRunning) "집중 끝! 식물이 다 자랐어요. 휴식 시작" else "집중 끝! 식물이 다 자랐어요. 휴식을 시작해볼까요?"
++                } else {
++                    if (store.pomoPhase == Phase.FOCUS && !store.pomoPaused) "휴식 끝! 다시 집중 시작" else "휴식 끝! 준비되면 집중을 시작하세요"
++                }
++            )
 +        }
-+    }
-+
-+    private fun completePhase(now: Long, natural: Boolean) {
-+        val phase = store.pomoPhase
-+        val endAt = if (natural) store.pomoEndAt else now
-+        PomodoroAlarmReceiver.cancel(this)
-+        if (phase == Phase.FOCUS) {
-+            val fs = store.pomoFocusStart
-+            if (fs > 0L) store.addSession(store.pomoSubjectId, fs, endAt)
-+            store.pomoFocusStart = 0L
-+            var next = Phase.SHORT
-+            if (natural) {
-+                store.pomoCycle = store.pomoCycle + 1
-+                store.incPomo(store.dayKey(endAt))
-+                if (store.pomoCycle % store.longEvery.coerceAtLeast(1) == 0) next = Phase.LONG
-+            }
-+            beginPhase(next, now, natural)
-+        } else {
-+            beginPhase(Phase.FOCUS, now, natural)
-+        }
-+    }
-+
-+    private fun beginPhase(phase: Int, now: Long, allowAuto: Boolean) {
-+        val len = store.phaseLengthMs(phase)
-+        store.pomoPhase = phase
-+        if (allowAuto && store.autoStart) {
-+            store.pomoPaused = false
-+            store.pomoEndAt = now + len
-+            if (phase == Phase.FOCUS) store.pomoFocusStart = now
-+            PomodoroAlarmReceiver.schedule(this, now + len, phase)
-+        } else {
-+            store.pomoPaused = true
-+            store.pomoRemaining = len
-+        }
++        syncRunningNotification()
++        if (tab == 0) updateHome(now)
 +    }
 +
 +    private fun stopStopwatchIfRunning(now: Long) {
@@ -2566,65 +2880,37 @@ index 0000000..a29b262
 +
 +    private fun pomoToggle() {
 +        val now = System.currentTimeMillis()
++        val subject = selectedPomoSubject()
++        if (subject == null) {
++            showBanner("홈에서 과목을 먼저 추가해주세요")
++            return
++        }
 +        val phase = store.pomoPhase
-+        if (phase == Phase.IDLE) {
-+            val pos = pomoSpinner?.selectedItemPosition ?: 0
-+            if (store.subjects.isEmpty() || pos < 0 || pos >= store.subjects.size) {
-+                showBanner("홈에서 과목을 먼저 추가해주세요")
-+                return
-+            }
++        val startingFocus = phase == Phase.IDLE || (phase == Phase.FOCUS && store.pomoPaused)
++        if (startingFocus) {
 +            stopStopwatchIfRunning(now)
 +            askNotificationPermission()
-+            store.pomoSubjectId = store.subjects[pos].id
-+            store.pomoCycle = 0
-+            store.plantWithered = false
-+            val len = store.phaseLengthMs(Phase.FOCUS)
-+            store.pomoPhase = Phase.FOCUS
-+            store.pomoPaused = false
-+            store.pomoEndAt = now + len
-+            store.pomoFocusStart = now
-+            PomodoroAlarmReceiver.schedule(this, now + len, Phase.FOCUS)
-+            showBanner("씨앗을 심었어요. ${store.focusMin}분 동안 잘 키워봐요")
-+        } else if (store.pomoPaused) {
-+            if (phase == Phase.FOCUS) stopStopwatchIfRunning(now)
-+            val remaining = store.pomoRemaining
-+            store.pomoPaused = false
-+            store.pomoEndAt = now + remaining
-+            if (phase == Phase.FOCUS) store.pomoFocusStart = now
-+            PomodoroAlarmReceiver.schedule(this, now + remaining, phase)
-+        } else {
-+            store.pomoRemaining = (store.pomoEndAt - now).coerceAtLeast(0L)
-+            store.pomoPaused = true
-+            if (phase == Phase.FOCUS && store.pomoFocusStart > 0L) {
-+                store.addSession(store.pomoSubjectId, store.pomoFocusStart, now)
-+                store.pomoFocusStart = 0L
-+            }
-+            PomodoroAlarmReceiver.cancel(this)
 +        }
++        PomodoroEngine.toggle(this, store, now, subject)
++        if (phase == Phase.IDLE) showBanner("씨앗을 심었어요. ${store.focusMin}분 동안 잘 키워봐요")
 +        syncRunningNotification()
 +        updatePomo(now)
 +        updateKeepScreen()
 +    }
 +
 +    private fun pomoExtend() {
-+        if (store.pomoPhase != Phase.FOCUS) return
-+        val now = System.currentTimeMillis()
-+        if (store.pomoPaused) {
-+            store.pomoRemaining = store.pomoRemaining + 5 * 60_000L
-+        } else {
-+            store.pomoEndAt = store.pomoEndAt + 5 * 60_000L
-+            PomodoroAlarmReceiver.schedule(this, store.pomoEndAt, Phase.FOCUS)
-+        }
++        PomodoroEngine.extend(this, store)
 +        showBanner("5분 더 집중해요")
 +        syncRunningNotification()
-+        updatePomo(now)
++        updatePomo(System.currentTimeMillis())
 +    }
 +
 +    private fun pomoSkip() {
 +        if (store.pomoPhase == Phase.IDLE) return
 +        val now = System.currentTimeMillis()
-+        if (store.pomoPhase == Phase.FOCUS && store.pomoPaused) store.pomoFocusStart = 0L
-+        completePhase(now, natural = false)
++        val wasFocus = store.pomoPhase == Phase.FOCUS
++        PomodoroEngine.skip(this, store, now)
++        showBanner(if (wasFocus) "집중을 건너뛰었어요. 뽀모도로로는 세지 않아요" else "휴식을 건너뛰었어요")
 +        syncRunningNotification()
 +        updatePomo(now)
 +        updateKeepScreen()
@@ -2633,30 +2919,75 @@ index 0000000..a29b262
 +    private fun pomoStop() {
 +        if (store.pomoPhase == Phase.IDLE) return
 +        val now = System.currentTimeMillis()
-+        if (store.pomoPhase == Phase.FOCUS && !store.pomoPaused && store.pomoFocusStart > 0L) {
-+            store.addSession(store.pomoSubjectId, store.pomoFocusStart, now)
-+        }
-+        store.pomoFocusStart = 0L
-+        store.pomoPhase = Phase.IDLE
-+        store.pomoPaused = false
-+        store.pomoCycle = 0
-+        PomodoroAlarmReceiver.cancel(this)
++        PomodoroEngine.stop(this, store, now)
 +        syncRunningNotification()
 +        updatePomo(now)
 +        updateKeepScreen()
 +    }
 +
-+    private fun witherNow() {
++    // ================================================================ tree
++
++    private val treeStages = listOf(
++        0 to "씨앗", 1 to "새싹", 5 to "묘목", 15 to "어린 나무",
++        40 to "나무", 80 to "큰 나무", 150 to "아름드리 나무", 300 to "열매 맺는 나무"
++    )
++
++    private fun buildTree(): View {
 +        val now = System.currentTimeMillis()
-+        if (store.pomoFocusStart > 0L) store.addSession(store.pomoSubjectId, store.pomoFocusStart, now)
-+        store.pomoFocusStart = 0L
-+        store.pomoPhase = Phase.IDLE
-+        store.pomoPaused = false
-+        store.pomoCycle = 0
-+        store.plantWithered = true
-+        store.witherNotice = true
-+        store.incWither(store.dayKey(now))
-+        PomodoroAlarmReceiver.cancel(this)
++        val col = column()
++        val total = store.timeBetween(0L, now + 1, now)
++        val hours = total / 3_600_000f
++        var stage = 0
++        for (i in treeStages.indices) if (hours >= treeStages[i].first) stage = i
++        val last = treeStages.size - 1
++        val stageFrac = if (stage >= last) 1f else {
++            val a = treeStages[stage].first.toFloat()
++            val b = treeStages[stage + 1].first.toFloat()
++            ((hours - a) / (b - a)).coerceIn(0f, 1f)
++        }
++        val growth = ((stage + stageFrac) / last).coerceIn(0f, 1f)
++
++        val main = card().apply { gravity = Gravity.CENTER_HORIZONTAL }
++        val tree = Tree3DView(this)
++        tree.growth = growth
++        tree.showFruit = stage >= last
++        main.addView(tree, lp(MATCH, dpi(320)))
++        main.addView(tv("손가락으로 돌려볼 수 있어요", 11f, C_SUB))
++        main.addView(tv(treeStages[stage].second, 24f, C_TEXT, true), lp(WRAP, WRAP, 10))
++        main.addView(tv("총 공부 시간 ${fmtKor(total)}", 14f, C_SUB), lp(WRAP, WRAP, 2))
++        if (stage < last) {
++            val bar = HBarView(this)
++            bar.fraction = stageFrac
++            main.addView(bar, lp(MATCH, dpi(8), 14))
++            val nextAt = treeStages[stage + 1].first * 3_600_000L
++            main.addView(tv("'${treeStages[stage + 1].second}'까지 ${fmtKor(nextAt - total)} 남았어요", 13f, C_SUB), lp(WRAP, WRAP, 8))
++        } else {
++            main.addView(tv("다 자랐어요! 열매가 열렸어요", 13f, C_WARN, true), lp(WRAP, WRAP, 8))
++        }
++        col.addView(main, lp())
++
++        val today = store.timeOnDay(store.dayStart(now), now)
++        val todayCard = card()
++        todayCard.addView(tv("오늘 자란 만큼", 13f, C_SUB))
++        todayCard.addView(tv(if (today > 0) "+${fmtKor(today)}" else "아직 0분이에요", 20f, C_ACCENT, true), lp(top = 2))
++        todayCard.addView(tv("스톱워치와 뽀모도로로 공부한 시간이 모두 나무에 쌓여요. 이 나무는 시들지 않아요.", 12f, C_SUB), lp(top = 6))
++        col.addView(todayCard, lp(top = 10))
++
++        col.addView(sectionTitle("성장 단계"), lp(top = 22))
++        val list = card()
++        for ((i, s) in treeStages.withIndex()) {
++            val reached = i <= stage
++            val row = LinearLayout(this).apply {
++                orientation = LinearLayout.HORIZONTAL
++                gravity = Gravity.CENTER_VERTICAL
++            }
++            row.addView(tv(if (reached) "●" else "○", 14f, if (reached) C_ACCENT else C_LINE), LinearLayout.LayoutParams(dpi(26), WRAP))
++            row.addView(tv(s.second, 15f, if (reached) C_TEXT else C_SUB, i == stage), LinearLayout.LayoutParams(0, WRAP, 1f))
++            row.addView(tv(if (s.first == 0) "시작" else "${s.first}시간", 13f, C_SUB))
++            list.addView(row, lp(top = if (i == 0) 0 else 10))
++        }
++        col.addView(list, lp(top = 8))
++        return scroll(col)
 +    }
 +
 +    private fun editPomodoro() {
@@ -2883,7 +3214,7 @@ index 0000000..a29b262
 +                        .setTitle("어느 과목이었나요?")
 +                        .setItems(names) { _, idx ->
 +                            store.changeSessionSubject(s, store.subjects[idx].id)
-+                            selectTab(2)
++                            selectTab(3)
 +                        }
 +                        .show()
 +                } else {
@@ -2891,7 +3222,7 @@ index 0000000..a29b262
 +                        .setMessage("이 기록을 지울까요?")
 +                        .setPositiveButton("지우기") { _, _ ->
 +                            store.removeSession(s)
-+                            selectTab(2)
++                            selectTab(3)
 +                        }
 +                        .setNegativeButton("취소", null)
 +                        .show()
@@ -2958,7 +3289,7 @@ index 0000000..a29b262
 +                val sid = store.subjects[spinner.selectedItemPosition.coerceIn(0, store.subjects.size - 1)].id
 +                store.addSession(sid, start, end)
 +                showBanner("${store.subjectName(sid)} ${fmtKor(end - start)} 기록했어요")
-+                selectTab(2)
++                selectTab(3)
 +            }
 +            .setNegativeButton("취소", null)
 +            .show()
@@ -3268,6 +3599,340 @@ index 0000000..a29b262
 +    }
 +
 +    private fun fmtClock(ms: Long): String = SimpleDateFormat("HH:mm", Locale.US).format(Date(ms))
++}
+diff --git a/app/src/main/java/org/torproject/android/timer/Tree3DView.kt b/app/src/main/java/org/torproject/android/timer/Tree3DView.kt
+new file mode 100644
+index 0000000..6a42094
+--- /dev/null
++++ b/app/src/main/java/org/torproject/android/timer/Tree3DView.kt
+@@ -0,0 +1,328 @@
++package org.torproject.android.timer
++
++import android.annotation.SuppressLint
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Paint
++import android.graphics.Path
++import android.graphics.RadialGradient
++import android.graphics.Shader
++import android.os.SystemClock
++import android.view.MotionEvent
++import android.view.View
++import java.util.Random
++import kotlin.math.PI
++import kotlin.math.abs
++import kotlin.math.cos
++import kotlin.math.max
++import kotlin.math.min
++import kotlin.math.sin
++import kotlin.math.sqrt
++
++/**
++ * A branching 3D tree that grows with total study time.
++ * The full branch structure is generated once (fixed seed); [growth] (0..1) reveals it
++ * level by level, so the same tree keeps getting bigger instead of changing shape.
++ */
++class Tree3DView(context: Context) : View(context) {
++
++    var growth = 0f
++    var showFruit = false
++
++    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        style = Paint.Style.STROKE
++        strokeCap = Paint.Cap.ROUND
++    }
++
++    // Camera
++    private val pitch = 0.3f
++    private val cosP = cos(pitch)
++    private val sinP = sin(pitch)
++    private val camDist = 11f
++    private val focal = 11f
++    private var unit = 1f
++    private var originX = 0f
++    private var originY = 0f
++    private val out = FloatArray(2)
++
++    // Rotation
++    private var yaw = 0.4f
++    private var spinVelocity = 0f
++    private var dragging = false
++    private var lastTouchX = 0f
++    private var lastTouchTime = 0L
++    private var resumeAutoAt = 0L
++    private var lastFrame = 0L
++    private var time = 0f
++
++    private class Node(
++        val dx: Float, val dy: Float, val dz: Float,
++        val len: Float, val depth: Int, val fruit: Boolean, val tint: Float
++    ) {
++        val children = ArrayList<Node>()
++    }
++
++    private val maxDepth = 6
++    private val root: Node = buildTree()
++
++    private class Op(val depth: Float, val draw: (Canvas) -> Unit)
++
++    // ------------------------------------------------------------------ structure
++
++    private fun normalize(v: FloatArray) {
++        val n = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).coerceAtLeast(0.0001f)
++        v[0] /= n
++        v[1] /= n
++        v[2] /= n
++    }
++
++    private fun buildTree(): Node {
++        val rnd = Random(20261205L)
++        fun grow(dir: FloatArray, len: Float, depth: Int): Node {
++            val node = Node(dir[0], dir[1], dir[2], len, depth, rnd.nextFloat() < 0.4f, rnd.nextFloat())
++            if (depth >= maxDepth) return node
++            val count = if (depth == 0) 3 else if (rnd.nextFloat() < 0.3f) 3 else 2
++            // basis perpendicular to dir
++            val ref = if (abs(dir[1]) < 0.9f) floatArrayOf(0f, 1f, 0f) else floatArrayOf(1f, 0f, 0f)
++            val u = floatArrayOf(
++                dir[1] * ref[2] - dir[2] * ref[1],
++                dir[2] * ref[0] - dir[0] * ref[2],
++                dir[0] * ref[1] - dir[1] * ref[0]
++            )
++            normalize(u)
++            val v = floatArrayOf(
++                dir[1] * u[2] - dir[2] * u[1],
++                dir[2] * u[0] - dir[0] * u[2],
++                dir[0] * u[1] - dir[1] * u[0]
++            )
++            val baseAz = rnd.nextFloat() * 2f * PI.toFloat()
++            for (k in 0 until count) {
++                val az = baseAz + k * 2f * PI.toFloat() / count + (rnd.nextFloat() - 0.5f) * 0.6f
++                val tilt = 0.42f + rnd.nextFloat() * 0.38f
++                val px = u[0] * cos(az) + v[0] * sin(az)
++                val py = u[1] * cos(az) + v[1] * sin(az)
++                val pz = u[2] * cos(az) + v[2] * sin(az)
++                val child = floatArrayOf(
++                    dir[0] * cos(tilt) + px * sin(tilt),
++                    dir[1] * cos(tilt) + py * sin(tilt) + 0.22f,
++                    dir[2] * cos(tilt) + pz * sin(tilt)
++                )
++                normalize(child)
++                node.children.add(grow(child, len * (0.68f + rnd.nextFloat() * 0.12f), depth + 1))
++            }
++            return node
++        }
++        return grow(floatArrayOf(0f, 1f, 0f), 1.0f, 0)
++    }
++
++    // ------------------------------------------------------------------ math
++
++    private fun project(x: Float, y: Float, z: Float): Float {
++        val cy = cos(yaw)
++        val sy = sin(yaw)
++        val x1 = x * cy - z * sy
++        val z1 = x * sy + z * cy
++        val y2 = y * cosP + z1 * sinP
++        val z2 = z1 * cosP - y * sinP
++        val s = focal / (camDist + z2)
++        out[0] = originX + x1 * s * unit
++        out[1] = originY - y2 * s * unit
++        return z2
++    }
++
++    private fun scaleAt(depth: Float): Float = focal / (camDist + depth) * unit
++
++    // ------------------------------------------------------------------ input
++
++    @SuppressLint("ClickableViewAccessibility")
++    override fun onTouchEvent(event: MotionEvent): Boolean {
++        when (event.actionMasked) {
++            MotionEvent.ACTION_DOWN -> {
++                parent?.requestDisallowInterceptTouchEvent(true)
++                dragging = true
++                lastTouchX = event.x
++                lastTouchTime = SystemClock.uptimeMillis()
++                spinVelocity = 0f
++                return true
++            }
++            MotionEvent.ACTION_MOVE -> {
++                val now = SystemClock.uptimeMillis()
++                val delta = (event.x - lastTouchX) / max(1, width) * 3.6f
++                yaw += delta
++                spinVelocity = delta / (max(1L, now - lastTouchTime) / 1000f)
++                lastTouchX = event.x
++                lastTouchTime = now
++                invalidate()
++                return true
++            }
++            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
++                dragging = false
++                parent?.requestDisallowInterceptTouchEvent(false)
++                resumeAutoAt = SystemClock.uptimeMillis() + 2500
++                return true
++            }
++        }
++        return super.onTouchEvent(event)
++    }
++
++    // ------------------------------------------------------------------ drawing
++
++    override fun onDraw(canvas: Canvas) {
++        super.onDraw(canvas)
++        val now = SystemClock.uptimeMillis()
++        val dt = if (lastFrame == 0L) 0f else min(0.05f, (now - lastFrame) / 1000f)
++        lastFrame = now
++        time += dt
++        if (!dragging) {
++            if (abs(spinVelocity) > 0.05f) {
++                yaw += spinVelocity * dt
++                spinVelocity *= (1f - 2.5f * dt).coerceIn(0f, 1f)
++            } else if (now > resumeAutoAt) {
++                yaw += 0.16f * dt
++            }
++        }
++
++        // Zoom in on a young tree and pull back as it grows
++        val young = 1f - growth.coerceIn(0f, 1f)
++        unit = min(width / 4.6f, height / 4.5f) * (1f + 0.9f * young * young)
++        originX = width / 2f
++        originY = height * 0.86f
++
++        drawGround(canvas)
++
++        val ops = ArrayList<Op>()
++        val g = growth.coerceIn(0f, 1f)
++        val visible = g * (maxDepth + 1)
++        val scale = 0.3f + 0.7f * g
++        val sway = 0.03f * sin(time * 0.9f)
++        collect(root, 0f, 0f, 0f, 0.16f * scale + 0.012f, visible, scale, sway, g, ops)
++        ops.sortByDescending { it.depth }
++        for (op in ops) op.draw(canvas)
++
++        if (isShown) postInvalidateOnAnimation()
++    }
++
++    private fun ring(r: Float, y: Float): Path {
++        val p = Path()
++        val n = 40
++        for (i in 0..n) {
++            val a = (i % n) * 2f * PI.toFloat() / n
++            project(r * cos(a), y, r * sin(a))
++            if (i == 0) p.moveTo(out[0], out[1]) else p.lineTo(out[0], out[1])
++        }
++        p.close()
++        return p
++    }
++
++    private fun drawGround(canvas: Canvas) {
++        project(0f, 0f, 0f)
++        val cx = out[0]
++        val cy = out[1]
++        project(2.0f, 0f, 0f)
++        val r = abs(out[0] - cx).coerceAtLeast(1f)
++        // soft shadow
++        fill.shader = RadialGradient(cx, cy, r * 1.15f, 0x55000000, 0x00000000, Shader.TileMode.CLAMP)
++        canvas.save()
++        canvas.scale(1f, 0.32f, cx, cy)
++        canvas.drawCircle(cx, cy, r * 1.15f, fill)
++        canvas.restore()
++        // grassy mound
++        fill.shader = RadialGradient(cx, cy - r * 0.1f, r * 1.05f, 0xFF5E9C4A.toInt(), 0xFF2F5A28.toInt(), Shader.TileMode.CLAMP)
++        canvas.drawPath(ring(0.8f + 0.9f * growth.coerceIn(0f, 1f), 0f), fill)
++        fill.shader = null
++        fill.color = 0xFF4B3527.toInt()
++        canvas.drawPath(ring(0.32f, 0.005f), fill)
++    }
++
++    private fun collect(
++        node: Node, sx: Float, sy: Float, sz: Float, radius: Float,
++        visible: Float, scale: Float, sway: Float, g: Float, ops: ArrayList<Op>
++    ) {
++        if (node.depth > visible) return
++        val f = (visible - node.depth).coerceIn(0f, 1f)
++        val len = node.len * scale * f
++        val swayX = sway * node.depth * node.depth * 0.12f
++        val ex = sx + node.dx * len + swayX
++        val ey = sy + node.dy * len
++        val ez = sz + node.dz * len
++
++        val za = project(sx, sy, sz)
++        val ax = out[0]
++        val ay = out[1]
++        val zb = project(ex, ey, ez)
++        val bx = out[0]
++        val by = out[1]
++        val depth = (za + zb) / 2f
++        val w = max(1.2f, radius * scaleAt(depth))
++        ops.add(Op(depth + 0.02f) { c ->
++            stroke.shader = null
++            stroke.strokeWidth = w
++            stroke.color = 0xFF6D4C41.toInt()
++            c.drawLine(ax, ay, bx, by, stroke)
++            stroke.strokeWidth = w * 0.32f
++            stroke.color = 0xFFA1887F.toInt()
++            c.drawLine(ax - w * 0.2f, ay, bx - w * 0.2f, by, stroke)
++        })
++
++        val frontier = node.children.isEmpty() || node.depth + 1 > visible
++        if (frontier && g > 0.01f) {
++            val size = (0.16f + 0.2f * g) * (0.35f + 0.65f * f)
++            addFoliage(ex, ey, ez, size, node.tint, node.fruit && showFruit, ops)
++        } else if (node.depth >= 3 && g > 0.3f) {
++            // small inner tufts make the crown fuller
++            addFoliage(ex, ey, ez, 0.1f + 0.08f * g, node.tint, false, ops)
++        }
++
++        for (child in node.children) {
++            collect(child, ex, ey, ez, radius * 0.66f, visible, scale, sway, g, ops)
++        }
++    }
++
++    private fun addFoliage(x: Float, y: Float, z: Float, size: Float, tint: Float, fruit: Boolean, ops: ArrayList<Op>) {
++        val offsets = floatArrayOf(
++            0f, 0f, 0f, 1f,
++            size * 0.55f, -size * 0.15f, size * 0.2f, 0.75f,
++            -size * 0.5f, size * 0.1f, -size * 0.25f, 0.7f,
++            size * 0.1f, size * 0.45f, -size * 0.1f, 0.65f
++        )
++        val light = mixColor(0xFFA5D66F.toInt(), 0xFFC5E1A5.toInt(), tint * 0.5f)
++        val dark = mixColor(0xFF2E7D32.toInt(), 0xFF1B5E20.toInt(), tint)
++        var i = 0
++        while (i < offsets.size) {
++            val px = x + offsets[i]
++            val py = y + offsets[i + 1]
++            val pz = z + offsets[i + 2]
++            val r = size * offsets[i + 3]
++            val depth = project(px, py, pz)
++            val cx = out[0]
++            val cy = out[1]
++            val rr = r * scaleAt(depth)
++            ops.add(Op(depth) { c ->
++                fill.shader = RadialGradient(cx - rr * 0.35f, cy - rr * 0.4f, rr * 1.35f, light, dark, Shader.TileMode.CLAMP)
++                c.drawCircle(cx, cy, rr, fill)
++                fill.shader = null
++            })
++            i += 4
++        }
++        if (fruit) {
++            val depth = project(x + size * 0.3f, y - size * 0.35f, z - size * 0.6f)
++            val cx = out[0]
++            val cy = out[1]
++            val rr = size * 0.22f * scaleAt(depth)
++            ops.add(Op(depth - 0.05f) { c ->
++                fill.shader = RadialGradient(cx - rr * 0.3f, cy - rr * 0.4f, rr * 1.4f, 0xFFFF8A80.toInt(), 0xFFC62828.toInt(), Shader.TileMode.CLAMP)
++                c.drawCircle(cx, cy, rr, fill)
++                fill.shader = null
++            })
++        }
++    }
++
++    private fun mixColor(a: Int, b: Int, t: Float): Int {
++        val k = t.coerceIn(0f, 1f)
++        val r = (((a shr 16) and 255) + ((((b shr 16) and 255) - ((a shr 16) and 255)) * k)).toInt()
++        val g = (((a shr 8) and 255) + ((((b shr 8) and 255) - ((a shr 8) and 255)) * k)).toInt()
++        val bl = ((a and 255) + (((b and 255) - (a and 255)) * k)).toInt()
++        return (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
++    }
 +}
 diff --git a/app/src/main/java/org/torproject/android/util/Prefs.kt b/app/src/main/java/org/torproject/android/util/Prefs.kt
 index 360b92e..6c0a5ac 100644
