@@ -67,12 +67,605 @@ index a884d5b..c5dc7c2 100644
              .setProgress(0, 0, false)
              .setContentIntent(null)
      }
+diff --git a/app/src/main/java/org/torproject/android/timer/Plant3DView.kt b/app/src/main/java/org/torproject/android/timer/Plant3DView.kt
+new file mode 100644
+index 0000000..5b6eb97
+--- /dev/null
++++ b/app/src/main/java/org/torproject/android/timer/Plant3DView.kt
+@@ -0,0 +1,587 @@
++package org.torproject.android.timer
++
++import android.annotation.SuppressLint
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.LinearGradient
++import android.graphics.Paint
++import android.graphics.Path
++import android.graphics.RadialGradient
++import android.graphics.Shader
++import android.os.SystemClock
++import android.view.MotionEvent
++import android.view.View
++import kotlin.math.PI
++import kotlin.math.abs
++import kotlin.math.cos
++import kotlin.math.max
++import kotlin.math.min
++import kotlin.math.pow
++import kotlin.math.sin
++import kotlin.math.sqrt
++
++/**
++ * A small software 3D renderer for a potted plant.
++ * Geometry lives in world units (y up, pot bottom at y = 0), is rotated around the
++ * vertical axis (auto spin or drag), tilted toward a camera looking slightly down,
++ * projected with perspective, lit by one directional light and drawn back to front.
++ */
++class Plant3DView(context: Context) : View(context) {
++
++    /** Growth from 0 (seed) to 1 (flowering). */
++    var progress = 0f
++    var withered = false
++    var animateGrowth = true
++
++    private val d = resources.displayMetrics.density
++    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        style = Paint.Style.STROKE
++        strokeCap = Paint.Cap.ROUND
++        strokeJoin = Paint.Join.ROUND
++    }
++
++    // Camera
++    private val pitch = 0.36f
++    private val cosP = cos(pitch)
++    private val sinP = sin(pitch)
++    private val camDist = 9f
++    private val focal = 9f
++    private var unit = 1f
++    private var originX = 0f
++    private var originY = 0f
++
++    // Light in camera space (from upper left, slightly toward the viewer)
++    private val lx: Float
++    private val ly: Float
++    private val lz: Float
++
++    init {
++        val x = -0.55f
++        val y = 0.75f
++        val z = -0.55f
++        val n = sqrt(x * x + y * y + z * z)
++        lx = x / n
++        ly = y / n
++        lz = z / n
++    }
++
++    // Rotation state
++    private var yaw = 0.6f
++    private var spinVelocity = 0f
++    private var dragging = false
++    private var lastTouchX = 0f
++    private var lastTouchTime = 0L
++    private var resumeAutoAt = 0L
++    private var lastFrame = 0L
++    private var time = 0f
++
++    // Pot dimensions
++    private val potH = 1.0f
++    private val potTopR = 1.0f
++    private val potBottomR = 0.74f
++    private val lipH = 0.16f
++    private val lipOut = 0.08f
++    private val wallIn = 0.07f
++    private val soilY = 0.9f
++    private val segments = 36
++
++    private class Op(val depth: Float, val draw: () -> Unit)
++
++    private val out = FloatArray(2)
++
++    // ------------------------------------------------------------------ math
++
++    /** Projects a world point into [out]; returns depth (larger = farther). */
++    private fun project(x: Float, y: Float, z: Float): Float {
++        val cy = cos(yaw)
++        val sy = sin(yaw)
++        val x1 = x * cy - z * sy
++        val z1 = x * sy + z * cy
++        val y2 = y * cosP + z1 * sinP
++        val z2 = z1 * cosP - y * sinP
++        val s = focal / (camDist + z2)
++        out[0] = originX + x1 * s * unit
++        out[1] = originY - y2 * s * unit
++        return z2
++    }
++
++    /** Lambert shade for a world-space normal, 0..1 (two sided when [twoSided]). */
++    private fun shade(nx: Float, ny: Float, nz: Float, twoSided: Boolean): Float {
++        val cy = cos(yaw)
++        val sy = sin(yaw)
++        val x1 = nx * cy - nz * sy
++        val z1 = nx * sy + nz * cy
++        val y2 = ny * cosP + z1 * sinP
++        val z2 = z1 * cosP - ny * sinP
++        var dot = x1 * lx + y2 * ly + z2 * lz
++        if (twoSided) dot = abs(dot)
++        return (0.32f + 0.68f * max(0f, dot)).coerceIn(0f, 1f)
++    }
++
++    /** Whether a world-space normal faces the camera. */
++    private fun facesCamera(nx: Float, ny: Float, nz: Float): Boolean {
++        val cy = cos(yaw)
++        val sy = sin(yaw)
++        val z1 = nx * sy + nz * cy
++        val z2 = z1 * cosP - ny * sinP
++        return z2 < 0f
++    }
++
++    private fun mix(a: Int, b: Int, t: Float): Int {
++        val k = t.coerceIn(0f, 1f)
++        val r = (Color.red(a) + (Color.red(b) - Color.red(a)) * k).toInt()
++        val g = (Color.green(a) + (Color.green(b) - Color.green(a)) * k).toInt()
++        val bl = (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * k).toInt()
++        return Color.rgb(r, g, bl)
++    }
++
++    private fun ease(t: Float): Float {
++        val x = t.coerceIn(0f, 1f)
++        return 1f - (1f - x).pow(2)
++    }
++
++    // ------------------------------------------------------------------ input
++
++    @SuppressLint("ClickableViewAccessibility")
++    override fun onTouchEvent(event: MotionEvent): Boolean {
++        when (event.actionMasked) {
++            MotionEvent.ACTION_DOWN -> {
++                parent?.requestDisallowInterceptTouchEvent(true)
++                dragging = true
++                lastTouchX = event.x
++                lastTouchTime = SystemClock.uptimeMillis()
++                spinVelocity = 0f
++                return true
++            }
++            MotionEvent.ACTION_MOVE -> {
++                val now = SystemClock.uptimeMillis()
++                val dx = event.x - lastTouchX
++                val delta = dx / max(1, width) * 3.6f
++                yaw += delta
++                val dt = max(1L, now - lastTouchTime) / 1000f
++                spinVelocity = delta / dt
++                lastTouchX = event.x
++                lastTouchTime = now
++                invalidate()
++                return true
++            }
++            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
++                dragging = false
++                parent?.requestDisallowInterceptTouchEvent(false)
++                resumeAutoAt = SystemClock.uptimeMillis() + 2500
++                invalidate()
++                return true
++            }
++        }
++        return super.onTouchEvent(event)
++    }
++
++    // ------------------------------------------------------------------ drawing
++
++    override fun onDraw(canvas: Canvas) {
++        super.onDraw(canvas)
++        val now = SystemClock.uptimeMillis()
++        val dt = if (lastFrame == 0L) 0f else min(0.05f, (now - lastFrame) / 1000f)
++        lastFrame = now
++        time += dt
++
++        if (!dragging) {
++            if (abs(spinVelocity) > 0.05f) {
++                yaw += spinVelocity * dt
++                spinVelocity *= (1f - 2.5f * dt).coerceIn(0f, 1f)
++            } else if (now > resumeAutoAt) {
++                yaw += 0.22f * dt
++            }
++        }
++
++        val totalH = 4.0f
++        unit = min(width * 0.5f, height / totalH)
++        originX = width / 2f
++        originY = height * 0.9f
++
++        drawShadow(canvas)
++
++        val behind = ArrayList<Op>()
++        val front = ArrayList<Op>()
++        buildPlant(behind, front)
++
++        drawPotInside(canvas)
++        behind.sortByDescending { it.depth }
++        for (op in behind) op.draw()
++        drawPotOutside(canvas)
++        front.sortByDescending { it.depth }
++        for (op in front) op.draw()
++
++        if (isShown) postInvalidateOnAnimation()
++    }
++
++    private lateinit var cv: Canvas
++
++    private fun drawShadow(canvas: Canvas) {
++        cv = canvas
++        project(0f, 0f, 0f)
++        val cx = out[0]
++        val cy = out[1]
++        project(potBottomR * 1.5f, 0f, 0f)
++        val rx = abs(out[0] - cx).coerceAtLeast(1f) * 1.25f
++        val ry = rx * 0.32f
++        fill.shader = RadialGradient(cx, cy, rx, 0x66000000, 0x00000000, Shader.TileMode.CLAMP)
++        canvas.save()
++        canvas.scale(1f, ry / rx, cx, cy)
++        canvas.drawCircle(cx, cy, rx, fill)
++        canvas.restore()
++        fill.shader = null
++    }
++
++    private fun ringPath(r: Float, y: Float): Path {
++        val p = Path()
++        for (i in 0..segments) {
++            val a = (i % segments) * 2f * PI.toFloat() / segments
++            project(r * cos(a), y, r * sin(a))
++            if (i == 0) p.moveTo(out[0], out[1]) else p.lineTo(out[0], out[1])
++        }
++        p.close()
++        return p
++    }
++
++    private val potBase = 0xFFC8734A.toInt()
++    private val potDark = 0xFF5D2E19.toInt()
++    private val potLight = 0xFFE9A27A.toInt()
++
++    private fun drawPotInside(canvas: Canvas) {
++        val innerR = potTopR - wallIn
++        // Inner back wall (seen through the opening, above the soil)
++        for (i in 0 until segments) {
++            val a0 = i * 2f * PI.toFloat() / segments
++            val a1 = (i + 1) * 2f * PI.toFloat() / segments
++            val am = (a0 + a1) / 2
++            val nx = -cos(am)
++            val nz = -sin(am)
++            if (!facesCamera(nx, 0f, nz)) continue
++            val p = Path()
++            project(innerR * cos(a0), potH, innerR * sin(a0)); p.moveTo(out[0], out[1])
++            project(innerR * cos(a1), potH, innerR * sin(a1)); p.lineTo(out[0], out[1])
++            project(innerR * cos(a1), soilY, innerR * sin(a1)); p.lineTo(out[0], out[1])
++            project(innerR * cos(a0), soilY, innerR * sin(a0)); p.lineTo(out[0], out[1])
++            p.close()
++            fill.color = mix(potDark, potBase, shade(nx, 0f, nz, false) * 0.7f)
++            canvas.drawPath(p, fill)
++        }
++        // Soil
++        val soil = ringPath(innerR, soilY)
++        project(0f, soilY, 0f)
++        val cx = out[0]
++        val cy = out[1]
++        project(innerR, soilY, 0f)
++        val r = abs(out[0] - cx).coerceAtLeast(1f)
++        fill.shader = RadialGradient(cx, cy - r * 0.15f, r * 1.1f, 0xFF6B4A33.toInt(), 0xFF3B2618.toInt(), Shader.TileMode.CLAMP)
++        canvas.drawPath(soil, fill)
++        fill.shader = null
++        // a few pebbles for texture
++        val pebbles = floatArrayOf(0.35f, 1.1f, 0.6f, 2.7f, 0.5f, 4.2f, 0.75f, 5.3f, 0.2f, 3.6f)
++        fill.color = 0xFF7A5A43.toInt()
++        var i = 0
++        while (i < pebbles.size) {
++            val pr = pebbles[i] * innerR
++            val pa = pebbles[i + 1]
++            project(pr * cos(pa), soilY + 0.005f, pr * sin(pa))
++            canvas.drawCircle(out[0], out[1], unit * 0.025f, fill)
++            i += 2
++        }
++    }
++
++    private fun drawPotOutside(canvas: Canvas) {
++        val slopeNy = (potBottomR - potTopR) / potH
++        // Body
++        for (i in 0 until segments) {
++            val a0 = i * 2f * PI.toFloat() / segments
++            val a1 = (i + 1) * 2f * PI.toFloat() / segments
++            val am = (a0 + a1) / 2
++            val nl = sqrt(1f + slopeNy * slopeNy)
++            val nx = cos(am) / nl
++            val ny = -slopeNy / nl
++            val nz = sin(am) / nl
++            if (!facesCamera(nx, ny, nz)) continue
++            val topY = potH - lipH
++            val rTop = potBottomR + (potTopR - potBottomR) * (topY / potH)
++            val p = Path()
++            project(potBottomR * cos(a0), 0f, potBottomR * sin(a0)); p.moveTo(out[0], out[1])
++            project(potBottomR * cos(a1), 0f, potBottomR * sin(a1)); p.lineTo(out[0], out[1])
++            project(rTop * cos(a1), topY, rTop * sin(a1)); p.lineTo(out[0], out[1])
++            project(rTop * cos(a0), topY, rTop * sin(a0)); p.lineTo(out[0], out[1])
++            p.close()
++            val s = shade(nx, ny, nz, false)
++            fill.color = if (s > 0.7f) mix(potBase, potLight, (s - 0.7f) / 0.3f) else mix(potDark, potBase, s / 0.7f)
++            canvas.drawPath(p, fill)
++            stroke.strokeWidth = 1f
++            stroke.color = fill.color
++            canvas.drawPath(p, stroke)
++        }
++        // Lip
++        val lipR = potTopR + lipOut
++        for (i in 0 until segments) {
++            val a0 = i * 2f * PI.toFloat() / segments
++            val a1 = (i + 1) * 2f * PI.toFloat() / segments
++            val am = (a0 + a1) / 2
++            val nx = cos(am)
++            val nz = sin(am)
++            if (!facesCamera(nx, 0f, nz)) continue
++            val p = Path()
++            project(lipR * cos(a0), potH - lipH, lipR * sin(a0)); p.moveTo(out[0], out[1])
++            project(lipR * cos(a1), potH - lipH, lipR * sin(a1)); p.lineTo(out[0], out[1])
++            project(lipR * cos(a1), potH, lipR * sin(a1)); p.lineTo(out[0], out[1])
++            project(lipR * cos(a0), potH, lipR * sin(a0)); p.lineTo(out[0], out[1])
++            p.close()
++            val s = shade(nx, 0f, nz, false)
++            fill.color = if (s > 0.7f) mix(potBase, potLight, (s - 0.7f) / 0.3f) else mix(potDark, potBase, s / 0.7f)
++            canvas.drawPath(p, fill)
++            stroke.strokeWidth = 1f
++            stroke.color = fill.color
++            canvas.drawPath(p, stroke)
++        }
++        // Rim top surface (annulus)
++        val outer = ringPath(lipR, potH)
++        val inner = ringPath(potTopR - wallIn, potH)
++        val ring = Path(outer)
++        ring.addPath(inner)
++        ring.fillType = Path.FillType.EVEN_ODD
++        fill.color = mix(potBase, potLight, shade(0f, 1f, 0f, false) - 0.35f)
++        canvas.drawPath(ring, fill)
++    }
++
++    // ------------------------------------------------------------------ plant
++
++    private class V(var x: Float, var y: Float, var z: Float)
++
++    private fun stemPoint(t: Float, height: Float, bend: Float, sway: Float): V {
++        val y = soilY + height * t
++        val x = bend * t * t + sway * t * t + 0.06f * sin(t * PI.toFloat()) * height * 0.3f
++        val z = 0.04f * sin(t * 2.2f) * height * 0.3f
++        return V(x, y, z)
++    }
++
++    private fun buildPlant(behind: ArrayList<Op>, front: ArrayList<Op>) {
++        val p = progress.coerceIn(0f, 1f)
++        val dead = withered
++        val rimY = potH
++
++        fun add(depth: Float, minY: Float, draw: () -> Unit) {
++            if (depth > 0.15f && minY < rimY + 0.05f) behind.add(Op(depth, draw)) else front.add(Op(depth, draw))
++        }
++
++        if (p <= 0.001f && !dead) {
++            // Seed resting on the soil
++            val z = project(0f, soilY + 0.04f, 0f)
++            val sx = out[0]
++            val sy = out[1]
++            add(z, soilY) {
++                fill.shader = RadialGradient(sx - unit * 0.02f, sy - unit * 0.02f, unit * 0.09f, 0xFFA1887F.toInt(), 0xFF4E342E.toInt(), Shader.TileMode.CLAMP)
++                cv.save()
++                cv.scale(1f, 0.7f, sx, sy)
++                cv.drawCircle(sx, sy, unit * 0.075f, fill)
++                cv.restore()
++                fill.shader = null
++            }
++            return
++        }
++
++        val grown = if (dead) max(p, 0.55f) else p
++        val height = 0.3f + 1.75f * ease(grown)
++        val sway = if (dead || !animateGrowth) 0f else 0.06f * sin(time * 1.4f)
++        val bend = if (dead) 0.9f else 0f
++
++        val stemGreen = if (dead) 0xFF7D6A55.toInt() else 0xFF3E8E41.toInt()
++        val stemLight = if (dead) 0xFFA48E74.toInt() else 0xFF7CC47F.toInt()
++        val leafDark = if (dead) 0xFF6D5A45.toInt() else 0xFF1F6B2E.toInt()
++        val leafLight = if (dead) 0xFFB89B72.toInt() else 0xFF8BD67A.toInt()
++
++        // Stem as short segments so leaves can sit in front of or behind it
++        val stemSteps = 14
++        val stemTopT = if (dead) 0.85f else 1f
++        for (i in 0 until stemSteps) {
++            val t0 = i / stemSteps.toFloat() * stemTopT
++            val t1 = (i + 1) / stemSteps.toFloat() * stemTopT
++            val a = stemPoint(t0, height, bend, sway)
++            val b = stemPoint(t1, height, bend, sway)
++            val za = project(a.x, a.y, a.z)
++            val ax = out[0]
++            val ay = out[1]
++            val zb = project(b.x, b.y, b.z)
++            val bx = out[0]
++            val by = out[1]
++            val w = unit * (0.085f - 0.045f * t0)
++            add((za + zb) / 2f, min(a.y, b.y)) {
++                stroke.shader = null
++                stroke.strokeWidth = w
++                stroke.color = stemGreen
++                cv.drawLine(ax, ay, bx, by, stroke)
++                stroke.strokeWidth = w * 0.35f
++                stroke.color = stemLight
++                cv.drawLine(ax - w * 0.22f, ay, bx - w * 0.22f, by, stroke)
++            }
++        }
++
++        // Leaves in opposite pairs, each pair turned 90 degrees from the one below
++        val nodes = 7
++        for (j in 0 until nodes) {
++            val appear = 0.03f + 0.11f * j
++            val scale = if (dead) (if (grown > appear) 1f else 0f) else ((p - appear) / 0.16f).coerceIn(0f, 1f)
++            if (scale <= 0f) continue
++            val f = 0.14f + 0.12f * j
++            val t = (f / 0.92f).coerceAtMost(0.95f) * stemTopT
++            val base = stemPoint(t, height, bend, sway)
++            for (k in 0..1) {
++                val az = j * 1.5708f + k * PI.toFloat() + 0.4f + j * 0.25f
++                val el = if (dead) -0.6f - 0.12f * ((j + k) % 3) else 0.32f + 0.3f * f
++                val length = (1.0f - 0.42f * f) * ease(scale)
++                val width = length * 0.42f
++                addLeaf(add = ::add, bx = base.x, by = base.y, bz = base.z, az = az, el = el,
++                    length = length, width = width, droop = if (dead) 0.25f else 0.34f,
++                    dark = leafDark, light = leafLight,
++                    flutter = if (dead) 0f else 0.05f * sin(time * 2.1f + j + k * 1.7f))
++            }
++        }
++
++        // Bud and flower
++        if (!dead && p > 0.82f) {
++            val top = stemPoint(stemTopT, height, bend, sway)
++            val bloom = ((p - 0.82f) / 0.18f).coerceIn(0f, 1f)
++            if (bloom < 1f) {
++                val z = project(top.x, top.y + 0.05f, top.z)
++                val sx = out[0]
++                val sy = out[1]
++                val r = unit * (0.07f + 0.06f * bloom)
++                add(z - 0.01f, top.y) {
++                    fill.shader = RadialGradient(sx - r * 0.3f, sy - r * 0.4f, r * 1.4f, 0xFFFFC1A8.toInt(), 0xFFD6604D.toInt(), Shader.TileMode.CLAMP)
++                    cv.drawCircle(sx, sy, r, fill)
++                    fill.shader = null
++                }
++            } else {
++                val petals = 10
++                for (k in 0 until petals) {
++                    val layer = k % 2
++                    val az = k * (2f * PI.toFloat() / petals) + layer * 0.3f + time * 0.05f
++                    addLeaf(add = ::add, bx = top.x, by = top.y + 0.02f, bz = top.z, az = az,
++                        el = if (layer == 0) 0.35f else 0.75f, length = if (layer == 0) 0.5f else 0.38f,
++                        width = 0.22f, droop = 0.15f, dark = 0xFFD65A6F.toInt(), light = 0xFFFFC7D1.toInt(),
++                        flutter = 0f, petal = true)
++                }
++                val z = project(top.x, top.y + 0.08f, top.z)
++                val sx = out[0]
++                val sy = out[1]
++                val r = unit * 0.11f
++                add(z - 0.2f, top.y) {
++                    fill.shader = RadialGradient(sx - r * 0.3f, sy - r * 0.3f, r * 1.3f, 0xFFFFF59D.toInt(), 0xFFF9A825.toInt(), Shader.TileMode.CLAMP)
++                    cv.save()
++                    cv.scale(1f, 0.75f, sx, sy)
++                    cv.drawCircle(sx, sy, r, fill)
++                    cv.restore()
++                    fill.shader = null
++                }
++            }
++        }
++
++        // Fallen leaves on the soil when withered
++        if (dead) {
++            val fallen = floatArrayOf(0.5f, 0.8f, 0.55f, 3.1f, 0.4f, 4.9f)
++            var j = 0
++            while (j < fallen.size) {
++                val r = fallen[j] * (potTopR - wallIn)
++                val a = fallen[j + 1]
++                val z = project(r * cos(a), soilY + 0.01f, r * sin(a))
++                val sx = out[0]
++                val sy = out[1]
++                add(z + 0.05f, soilY) {
++                    fill.color = 0xFF8D6E4F.toInt()
++                    cv.save()
++                    cv.rotate(a * 40f, sx, sy)
++                    cv.drawOval(sx - unit * 0.12f, sy - unit * 0.035f, sx + unit * 0.12f, sy + unit * 0.035f, fill)
++                    cv.restore()
++                }
++                j += 2
++            }
++        }
++    }
++
++    private fun addLeaf(
++        add: (Float, Float, () -> Unit) -> Unit,
++        bx: Float, by: Float, bz: Float,
++        az: Float, el: Float, length: Float, width: Float, droop: Float,
++        dark: Int, light: Int, flutter: Float, petal: Boolean = false
++    ) {
++        if (length <= 0.01f) return
++        val elev = el + flutter
++        val fx = cos(elev) * cos(az)
++        val fy = sin(elev)
++        val fz = cos(elev) * sin(az)
++        val sx = -sin(az)
++        val sz = cos(az)
++        // normal = side x forward
++        var nx = 0f * fz - sz * fy
++        var ny = sz * fx - sx * fz
++        var nz = sx * fy - 0f * fx
++        val nl = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(0.0001f)
++        nx /= nl
++        ny /= nl
++        nz /= nl
++
++        val steps = 9
++        val pts = FloatArray((steps + 1) * 4)
++        var depthSum = 0f
++        var minY = by
++        // left edge from base to tip, then right edge back
++        for (k in 0..steps) {
++            val u = k / steps.toFloat()
++            val half = width * max(0f, sin(PI.toFloat() * u)).pow(0.85f) * (1f - 0.25f * u) * (if (petal) 1.15f else 1f)
++            val along = length * u
++            val dropY = -droop * along * along
++            val cup = 0.12f * width
++            for (side in 0..1) {
++                val v = if (side == 0) half else -half
++                val px = bx + fx * along + sx * v + nx * cup
++                val py = by + fy * along + dropY + ny * cup
++                val pz = bz + fz * along + sz * v + nz * cup
++                val z = project(px, py, pz)
++                depthSum += z
++                minY = min(minY, py)
++                val idx = if (side == 0) k * 2 else ((steps + 1) * 2 + (steps - k) * 2)
++                pts[idx] = out[0]
++                pts[idx + 1] = out[1]
++            }
++        }
++        project(bx, by, bz)
++        val baseX = out[0]
++        val baseY = out[1]
++        project(bx + fx * length, by + fy * length - droop * length * length, bz + fz * length)
++        val tipX = out[0]
++        val tipY = out[1]
++        val depth = depthSum / ((steps + 1) * 2)
++
++        val s = shade(nx, ny, nz, true)
++        val facing = facesCamera(nx, ny, nz)
++        val baseColor = mix(dark, light, s * (if (facing) 0.85f else 0.55f))
++        val tipColor = mix(dark, light, min(1f, s * (if (facing) 1.15f else 0.75f)))
++
++        add(depth, minY) {
++            val path = Path()
++            path.moveTo(pts[0], pts[1])
++            var q = 2
++            while (q < pts.size) {
++                path.lineTo(pts[q], pts[q + 1])
++                q += 2
++            }
++            path.close()
++            fill.shader = LinearGradient(baseX, baseY, tipX, tipY, baseColor, tipColor, Shader.TileMode.CLAMP)
++            cv.drawPath(path, fill)
++            fill.shader = null
++            if (!petal) {
++                stroke.shader = null
++                stroke.strokeWidth = max(1f, unit * 0.012f)
++                stroke.color = mix(baseColor, Color.WHITE, 0.25f)
++                cv.drawLine(baseX, baseY, (baseX + tipX * 2) / 3f, (baseY + tipY * 2) / 3f, stroke)
++            }
++        }
++    }
++}
 diff --git a/app/src/main/java/org/torproject/android/timer/PomodoroAlarmReceiver.kt b/app/src/main/java/org/torproject/android/timer/PomodoroAlarmReceiver.kt
 new file mode 100644
-index 0000000..ad4dc0f
+index 0000000..6ae1e37
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/PomodoroAlarmReceiver.kt
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,144 @@
 +package org.torproject.android.timer
 +
 +import android.Manifest
@@ -95,6 +688,7 @@ index 0000000..ad4dc0f
 +class PomodoroAlarmReceiver : BroadcastReceiver() {
 +    override fun onReceive(context: Context, intent: Intent) {
 +        if (TimerActivity.visible) return
++        TimerNotifier.cancelRunning(context)
 +        val phase = intent.getIntExtra(EXTRA_PHASE, Phase.FOCUS)
 +        val title = if (phase == Phase.FOCUS) "집중 끝! 잠깐 쉬어요" else "휴식 끝! 다시 집중해요"
 +        TimerNotifier.show(context, title)
@@ -143,6 +737,49 @@ index 0000000..ad4dc0f
 +        }
 +    }
 +
++    private const val RUN_CHANNEL = "study_timer_running"
++    private const val RUN_ID = 7003
++
++    /** Ongoing notification with a live clock while the stopwatch or a pomodoro runs. */
++    fun showRunning(context: Context, title: String, whenMs: Long, countDown: Boolean) {
++        try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(
++                    NotificationChannel(RUN_CHANNEL, "진행 중인 타이머", NotificationManager.IMPORTANCE_LOW)
++                )
++            }
++            if (Build.VERSION.SDK_INT >= 33 &&
++                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
++            ) return
++            val open = PendingIntent.getActivity(
++                context, 1, Intent(context, TimerActivity::class.java),
++                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++            )
++            val notification = NotificationCompat.Builder(context, RUN_CHANNEL)
++                .setSmallIcon(R.drawable.ic_study_timer_small)
++                .setContentTitle(title)
++                .setContentText("공부 타이머")
++                .setWhen(whenMs)
++                .setShowWhen(true)
++                .setUsesChronometer(true)
++                .setChronometerCountDown(countDown)
++                .setOngoing(true)
++                .setOnlyAlertOnce(true)
++                .setSilent(true)
++                .setContentIntent(open)
++                .build()
++            NotificationManagerCompat.from(context).notify(RUN_ID, notification)
++        } catch (_: Exception) {
++        }
++    }
++
++    fun cancelRunning(context: Context) {
++        try {
++            NotificationManagerCompat.from(context).cancel(RUN_ID)
++        } catch (_: Exception) {
++        }
++    }
++
 +    fun show(context: Context, title: String) {
 +        vibrate(context)
 +        try {
@@ -175,10 +812,10 @@ index 0000000..ad4dc0f
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/StudyStore.kt b/app/src/main/java/org/torproject/android/timer/StudyStore.kt
 new file mode 100644
-index 0000000..2f9826b
+index 0000000..7188410
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/StudyStore.kt
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,448 @@
 +package org.torproject.android.timer
 +
 +import android.content.Context
@@ -265,6 +902,23 @@ index 0000000..2f9826b
 +    var focusGuard: Boolean
 +        get() = prefs.getBoolean("focus_guard", true)
 +        set(v) = put { putBoolean("focus_guard", v) }
++
++    /** Hour (0..6) at which a new study day begins, for late-night studying. */
++    var dayStartHour: Int
++        get() = prefs.getInt("day_start_hour", 0)
++        set(v) = put { putInt("day_start_hour", v) }
++
++    var runningNotification: Boolean
++        get() = prefs.getBoolean("running_notification", true)
++        set(v) = put { putBoolean("running_notification", v) }
++
++    var backPlead: Boolean
++        get() = prefs.getBoolean("back_plead", true)
++        set(v) = put { putBoolean("back_plead", v) }
++
++    fun wasCarried(day: String): Boolean = prefs.getBoolean("carried_$day", false)
++
++    fun markCarried(day: String) = put { putBoolean("carried_$day", true) }
 +
 +    // ------------------------------------------------------------ stopwatch state
 +
@@ -487,6 +1141,115 @@ index 0000000..2f9826b
 +    fun timeOnDay(dayStart: Long, now: Long, subjectId: Long? = null): Long =
 +        timeBetween(dayStart, nextDayStart(dayStart), now, subjectId)
 +
++    // ------------------------------------------------------------ study days
++
++    /** Start of the study day containing [ms]; a day runs from dayStartHour to dayStartHour. */
++    fun dayStart(ms: Long): Long {
++        val h = dayStartHour
++        val c = Calendar.getInstance()
++        c.timeInMillis = ms
++        c.add(Calendar.HOUR_OF_DAY, -h)
++        c.set(Calendar.HOUR_OF_DAY, 0)
++        c.set(Calendar.MINUTE, 0)
++        c.set(Calendar.SECOND, 0)
++        c.set(Calendar.MILLISECOND, 0)
++        c.set(Calendar.HOUR_OF_DAY, h)
++        return c.timeInMillis
++    }
++
++    fun nextDayStart(ms: Long): Long = addDays(dayStart(ms), 1)
++
++    fun addDays(dayStartMs: Long, days: Int): Long {
++        val c = Calendar.getInstance()
++        c.timeInMillis = dayStartMs
++        c.add(Calendar.DAY_OF_MONTH, days)
++        c.set(Calendar.HOUR_OF_DAY, dayStartHour)
++        c.set(Calendar.MINUTE, 0)
++        c.set(Calendar.SECOND, 0)
++        c.set(Calendar.MILLISECOND, 0)
++        return c.timeInMillis
++    }
++
++    fun dayKey(ms: Long): String = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date(dayStart(ms)))
++
++    // ------------------------------------------------------------ editing
++
++    fun moveSubject(subject: Subject, delta: Int) {
++        val i = subjects.indexOf(subject)
++        val j = i + delta
++        if (i < 0 || j < 0 || j >= subjects.size) return
++        subjects.removeAt(i)
++        subjects.add(j, subject)
++        saveSubjects()
++    }
++
++    fun removeSession(session: Session) {
++        sessions.remove(session)
++        saveSessions()
++    }
++
++    fun changeSessionSubject(session: Session, subjectId: Long) {
++        val i = sessions.indexOf(session)
++        if (i < 0) return
++        sessions[i] = Session(subjectId, session.start, session.end)
++        saveSessions()
++    }
++
++    // ------------------------------------------------------------ backup
++
++    fun exportJson(): String {
++        val root = JSONObject()
++        root.put("format", "study-timer-backup-1")
++        val data = JSONObject()
++        for ((key, value) in prefs.all) {
++            val entry = JSONObject()
++            when (value) {
++                is Boolean -> entry.put("t", "b").put("v", value)
++                is Int -> entry.put("t", "i").put("v", value)
++                is Long -> entry.put("t", "l").put("v", value)
++                is Float -> entry.put("t", "f").put("v", value.toDouble())
++                is String -> entry.put("t", "s").put("v", value)
++                else -> continue
++            }
++            data.put(key, entry)
++        }
++        root.put("data", data)
++        return root.toString()
++    }
++
++    /** Replaces everything with a backup made by [exportJson]. Returns false if the text is not a backup. */
++    fun importJson(text: String): Boolean {
++        val root = try {
++            JSONObject(text)
++        } catch (_: Exception) {
++            return false
++        }
++        if (root.optString("format") != "study-timer-backup-1") return false
++        val data = root.optJSONObject("data") ?: return false
++        val editor = prefs.edit()
++        editor.clear()
++        val keys = data.keys()
++        while (keys.hasNext()) {
++            val key = keys.next()
++            val entry = data.optJSONObject(key) ?: continue
++            when (entry.optString("t")) {
++                "b" -> editor.putBoolean(key, entry.optBoolean("v"))
++                "i" -> editor.putInt(key, entry.optInt("v"))
++                "l" -> editor.putLong(key, entry.optLong("v"))
++                "f" -> editor.putFloat(key, entry.optDouble("v").toFloat())
++                "s" -> editor.putString(key, entry.optString("v"))
++            }
++        }
++        editor.putLong("run_subject", -1L)
++        editor.putLong("run_start", 0L)
++        editor.putInt("pomo_phase", Phase.IDLE)
++        editor.putBoolean("pomo_paused", false)
++        editor.putLong("pomo_focus_start", 0L)
++        editor.commit()
++        load()
++        return true
++    }
++
 +    companion object {
 +        val PALETTE = intArrayOf(
 +            0xFFE57373.toInt(),
@@ -499,34 +1262,14 @@ index 0000000..2f9826b
 +            0xFFA1887F.toInt()
 +        )
 +
-+        fun dayStart(ms: Long): Long {
-+            val c = Calendar.getInstance()
-+            c.timeInMillis = ms
-+            c.set(Calendar.HOUR_OF_DAY, 0)
-+            c.set(Calendar.MINUTE, 0)
-+            c.set(Calendar.SECOND, 0)
-+            c.set(Calendar.MILLISECOND, 0)
-+            return c.timeInMillis
-+        }
-+
-+        fun nextDayStart(ms: Long): Long = addDays(dayStart(ms), 1)
-+
-+        fun addDays(dayStartMs: Long, days: Int): Long {
-+            val c = Calendar.getInstance()
-+            c.timeInMillis = dayStartMs
-+            c.add(Calendar.DAY_OF_MONTH, days)
-+            return dayStart(c.timeInMillis)
-+        }
-+
-+        fun dayKey(ms: Long): String = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date(ms))
 +    }
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/StudyViews.kt b/app/src/main/java/org/torproject/android/timer/StudyViews.kt
 new file mode 100644
-index 0000000..636117e
+index 0000000..e6bf5f7
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/StudyViews.kt
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,235 @@
 +package org.torproject.android.timer
 +
 +import android.content.Context
@@ -691,8 +1434,8 @@ index 0000000..636117e
 +    }
 +}
 +
-+/** A plant that grows during a focus session and withers when the session is abandoned. */
-+class PlantView(context: Context) : View(context) {
++/** Circular progress ring with rounded ends. */
++class RingView(context: Context) : View(context) {
 +    var progress = 0f
 +        set(v) {
 +            if (field != v) {
@@ -700,99 +1443,78 @@ index 0000000..636117e
 +                invalidate()
 +            }
 +        }
-+    var withered = false
-+        set(v) {
-+            if (field != v) {
-+                field = v
-+                invalidate()
-+            }
-+        }
++    var color = C_ACCENT
++    var trackColor = C_LINE
++    var strokeDp = 12f
 +
-+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        style = Paint.Style.STROKE
++        strokeCap = Paint.Cap.ROUND
++    }
 +    private val d = resources.displayMetrics.density
 +
 +    override fun onDraw(canvas: Canvas) {
 +        super.onDraw(canvas)
-+        val w = width.toFloat()
-+        val h = height.toFloat()
-+        val cx = w / 2
-+        val potTop = h * 0.74f
-+        val potBottom = h * 0.96f
-+
-+        paint.style = Paint.Style.FILL
-+        paint.color = 0xFF8D6E63.toInt()
-+        val pot = Path()
-+        pot.moveTo(cx - w * 0.2f, potTop)
-+        pot.lineTo(cx + w * 0.2f, potTop)
-+        pot.lineTo(cx + w * 0.14f, potBottom)
-+        pot.lineTo(cx - w * 0.14f, potBottom)
-+        pot.close()
-+        canvas.drawPath(pot, paint)
-+        paint.color = 0xFF6D4C41.toInt()
-+        canvas.drawRect(cx - w * 0.22f, potTop - h * 0.04f, cx + w * 0.22f, potTop, paint)
-+
-+        val base = potTop - h * 0.04f
-+        val prog = progress.coerceIn(0f, 1f)
-+
-+        if (prog <= 0f && !withered) {
-+            paint.color = 0xFF795548.toInt()
-+            canvas.drawOval(RectF(cx - 7 * d, base - 9 * d, cx + 7 * d, base + 1 * d), paint)
-+            return
++        val sw = strokeDp * d
++        val size = minOf(width, height) - sw
++        val l = (width - size) / 2f
++        val t = (height - size) / 2f
++        val rect = RectF(l, t, l + size, t + size)
++        paint.strokeWidth = sw
++        paint.color = trackColor
++        canvas.drawArc(rect, 0f, 360f, false, paint)
++        val sweep = 360f * progress.coerceIn(0f, 1f)
++        if (sweep > 0f) {
++            paint.color = color
++            canvas.drawArc(rect, -90f, sweep, false, paint)
 +        }
++    }
++}
 +
-+        val stemColor = if (withered) 0xFF8D7B68.toInt() else 0xFF4CAF50.toInt()
-+        val leafColor = if (withered) 0xFFA1887F.toInt() else 0xFF66BB6A.toInt()
-+        val grown = if (withered) maxOf(prog, 0.5f) else maxOf(prog, 0.12f)
-+        val stemH = h * 0.58f * grown
-+        val lean = if (withered) w * 0.16f else 0f
-+        val topX = cx + lean
-+        val topY = base - stemH + (if (withered) stemH * 0.35f else 0f)
++/** Study planner grid: one row per hour, six 10-minute cells, colored by subject. */
++class TimeGridView(context: Context) : View(context) {
++    var startHour = 0
++    var cells: IntArray = IntArray(144)
 +
-+        paint.style = Paint.Style.STROKE
-+        paint.strokeWidth = 5 * d
-+        paint.strokeCap = Paint.Cap.ROUND
-+        paint.color = stemColor
-+        val stem = Path()
-+        stem.moveTo(cx, base)
-+        stem.quadTo(cx, base - stemH * 0.7f, topX, topY)
-+        canvas.drawPath(stem, paint)
++    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val d = resources.displayMetrics.density
 +
-+        paint.style = Paint.Style.FILL
-+        paint.color = leafColor
-+        val thresholds = floatArrayOf(0.2f, 0.45f, 0.7f)
-+        for (i in thresholds.indices) {
-+            if (!withered && prog < thresholds[i]) continue
-+            val dir = if (i % 2 == 0) -1 else 1
-+            val y = base - stemH * (0.3f + 0.2f * i) + (if (withered) 10 * d else 0f)
-+            val ox = cx + dir * 15 * d + (if (withered) lean * (0.3f + 0.2f * i) else 0f)
-+            val lw = 24 * d
-+            val lh = 11 * d
-+            canvas.drawOval(RectF(ox - lw / 2, y - lh / 2, ox + lw / 2, y + lh / 2), paint)
-+        }
++    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        val w = MeasureSpec.getSize(widthMeasureSpec)
++        setMeasuredDimension(w, (24 * 15 * d).toInt())
++    }
 +
-+        if (!withered && prog >= 1f) {
-+            paint.color = 0xFFFFB74D.toInt()
-+            val r = 8 * d
-+            for (k in 0 until 5) {
-+                val a = Math.toRadians((k * 72 - 90).toDouble())
-+                val px = topX + (Math.cos(a) * r * 1.3).toFloat()
-+                val py = topY + (Math.sin(a) * r * 1.3).toFloat()
-+                canvas.drawCircle(px, py, r, paint)
++    override fun onDraw(canvas: Canvas) {
++        super.onDraw(canvas)
++        val labelW = 30 * d
++        val rowH = 15 * d
++        val gap = 2 * d
++        val cellW = (width - labelW) / 6f
++        paint.textSize = 10 * d
++        paint.textAlign = Paint.Align.RIGHT
++        for (r in 0 until 24) {
++            val top = r * rowH
++            paint.color = C_SUB
++            canvas.drawText("${(startHour + r) % 24}", labelW - 8 * d, top + rowH * 0.72f, paint)
++            for (c in 0 until 6) {
++                val color = cells[r * 6 + c]
++                paint.color = if (color == 0) C_LINE else color
++                val l = labelW + c * cellW
++                canvas.drawRoundRect(RectF(l + gap / 2, top + gap / 2, l + cellW - gap / 2, top + rowH - gap / 2), 3 * d, 3 * d, paint)
 +            }
-+            paint.color = 0xFFFFF176.toInt()
-+            canvas.drawCircle(topX, topY, r * 0.9f, paint)
 +        }
 +    }
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/TimerActivity.kt b/app/src/main/java/org/torproject/android/timer/TimerActivity.kt
 new file mode 100644
-index 0000000..9e380d1
+index 0000000..a29b262
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/TimerActivity.kt
-@@ -0,0 +1,1240 @@
+@@ -0,0 +1,1758 @@
 +package org.torproject.android.timer
 +
 +import android.Manifest
++import android.animation.ObjectAnimator
 +import android.app.DatePickerDialog
 +import android.content.Intent
 +import android.content.pm.PackageManager
@@ -800,13 +1522,17 @@ index 0000000..9e380d1
 +import android.graphics.Color
 +import android.graphics.Paint
 +import android.graphics.Typeface
++import android.graphics.drawable.Drawable
 +import android.graphics.drawable.GradientDrawable
++import android.graphics.drawable.RippleDrawable
 +import android.os.Build
 +import android.os.Bundle
 +import android.os.Handler
 +import android.os.Looper
 +import android.os.PowerManager
++import android.os.SystemClock
 +import android.view.Gravity
++import android.view.HapticFeedbackConstants
 +import android.view.View
 +import android.view.ViewGroup
 +import android.view.WindowManager
@@ -816,11 +1542,12 @@ index 0000000..9e380d1
 +import android.widget.FrameLayout
 +import android.widget.LinearLayout
 +import android.widget.NumberPicker
-+import android.widget.ProgressBar
 +import android.widget.ScrollView
 +import android.widget.Spinner
 +import android.widget.TextView
-+import android.widget.Toast
++import android.widget.TimePicker
++import androidx.activity.OnBackPressedCallback
++import androidx.activity.result.contract.ActivityResultContracts
 +import androidx.appcompat.app.AlertDialog
 +import androidx.appcompat.app.AppCompatActivity
 +import androidx.appcompat.widget.SwitchCompat
@@ -834,8 +1561,8 @@ index 0000000..9e380d1
 +import java.util.Locale
 +
 +/**
-+ * Study timer: per-subject stopwatch (home), pomodoro with a growing plant, and statistics.
-+ * Long-press either big clock to open the hidden connection screen (Orbot).
++ * Study timer: per-subject stopwatch (home), pomodoro with a 3D plant, and statistics.
++ * Long-press a big clock to open the hidden connection screen (Orbot).
 + */
 +class TimerActivity : AppCompatActivity() {
 +
@@ -846,6 +1573,7 @@ index 0000000..9e380d1
 +        private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 +        private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 +        private val WEEKDAYS = arrayOf("일", "월", "화", "수", "목", "금", "토")
++        private const val TEN_MIN = 600_000L
 +    }
 +
 +    private lateinit var store: StudyStore
@@ -855,30 +1583,88 @@ index 0000000..9e380d1
 +    private var builtForDay = ""
 +
 +    private lateinit var content: FrameLayout
++    private lateinit var dateText: TextView
 +    private lateinit var ddayText: TextView
++    private lateinit var banner: TextView
 +    private val navButtons = ArrayList<TextView>()
 +
 +    // Home tab views
++    private var homeRing: RingView? = null
 +    private var homeClock: TextView? = null
 +    private var homeSubtitle: TextView? = null
-+    private var goalBar: ProgressBar? = null
 +    private var goalText: TextView? = null
 +    private val subjectTimeViews = HashMap<Long, TextView>()
 +    private val subjectPlayViews = HashMap<Long, TextView>()
++    private val subjectRows = HashMap<Long, View>()
++    private var paintedRunning = Long.MIN_VALUE
 +
 +    // Pomodoro tab views
 +    private var pomoClock: TextView? = null
 +    private var pomoPhaseText: TextView? = null
 +    private var pomoCycleText: TextView? = null
 +    private var pomoStartButton: TextView? = null
++    private var pomoExtendButton: TextView? = null
 +    private var pomoSpinner: Spinner? = null
-+    private var plantView: PlantView? = null
++    private var pomoBar: HBarView? = null
++    private var plantView: Plant3DView? = null
++
++    // Back button pleading
++    private var backCount = 0
++    private var lastBackAt = 0L
++    private val backCallback = object : OnBackPressedCallback(true) {
++        override fun handleOnBackPressed() {
++            onBackRequested()
++        }
++    }
 +
 +    private val ticker = object : Runnable {
 +        override fun run() {
 +            tick()
 +            handler.postDelayed(this, 500)
 +        }
++    }
++
++    private val hideBanner = Runnable {
++        banner.animate().alpha(0f).translationY(dp(24f)).setDuration(220)
++            .withEndAction { banner.visibility = View.GONE }.start()
++    }
++
++    private val exportLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
++        if (uri == null) return@registerForActivityResult
++        try {
++            contentResolver.openOutputStream(uri)?.use { it.write(store.exportJson().toByteArray()) }
++            showBanner("백업 파일을 저장했어요")
++        } catch (_: Exception) {
++            showBanner("백업 파일을 저장하지 못했어요")
++        }
++    }
++
++    private val importLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
++        if (uri == null) return@registerForActivityResult
++        val text = try {
++            contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
++        } catch (_: Exception) {
++            null
++        }
++        if (text == null) {
++            showBanner("파일을 읽지 못했어요")
++            return@registerForActivityResult
++        }
++        AlertDialog.Builder(this)
++            .setTitle("백업 불러오기")
++            .setMessage("지금 기록과 설정이 백업 파일 내용으로 바뀌어요. 계속할까요?")
++            .setPositiveButton("불러오기") { _, _ ->
++                PomodoroAlarmReceiver.cancel(this)
++                if (store.importJson(text)) {
++                    showBanner("백업을 불러왔어요")
++                } else {
++                    showBanner("공부 타이머 백업 파일이 아니에요")
++                }
++                syncRunningNotification()
++                selectTab(tab)
++            }
++            .setNegativeButton("취소", null)
++            .show()
 +    }
 +
 +    // ================================================================ lifecycle
@@ -888,27 +1674,33 @@ index 0000000..9e380d1
 +        store = StudyStore(this)
 +        WindowCompat.setDecorFitsSystemWindows(window, false)
 +
-+        val root = LinearLayout(this).apply {
-+            orientation = LinearLayout.VERTICAL
-+            setBackgroundColor(C_BG)
-+        }
-+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
++        val outer = FrameLayout(this).apply { setBackgroundColor(C_BG) }
++        ViewCompat.setOnApplyWindowInsetsListener(outer) { v, insets ->
 +            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
 +            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
 +            insets
 +        }
 +
++        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
++
 +        val top = LinearLayout(this).apply {
 +            orientation = LinearLayout.HORIZONTAL
 +            gravity = Gravity.CENTER_VERTICAL
-+            setPadding(dpi(20), dpi(14), dpi(8), dpi(4))
++            setPadding(dpi(20), dpi(12), dpi(14), dpi(6))
 +        }
-+        ddayText = tv("", 16f, C_WARN, true).apply {
++        val titles = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
 +            setOnClickListener { editDday() }
 +        }
-+        top.addView(ddayText, LinearLayout.LayoutParams(0, WRAP, 1f))
-+        top.addView(tv("설정", 15f, C_SUB).apply {
-+            setPadding(dpi(14), dpi(8), dpi(14), dpi(8))
++        dateText = tv("", 13f, C_SUB)
++        ddayText = tv("", 18f, C_WARN, true)
++        titles.addView(dateText)
++        titles.addView(ddayText)
++        top.addView(titles, LinearLayout.LayoutParams(0, WRAP, 1f))
++        top.addView(tv("설정", 14f, C_TEXT, true).apply {
++            gravity = Gravity.CENTER
++            background = pressable(rounded(C_CARD, 20f, C_LINE), 20f)
++            setPadding(dpi(16), dpi(8), dpi(16), dpi(8))
 +            setOnClickListener { openSettings() }
 +        })
 +        root.addView(top)
@@ -919,20 +1711,42 @@ index 0000000..9e380d1
 +        val nav = LinearLayout(this).apply {
 +            orientation = LinearLayout.HORIZONTAL
 +            setBackgroundColor(C_CARD)
-+            setPadding(dpi(8), dpi(4), dpi(8), dpi(4))
++            setPadding(dpi(10), dpi(8), dpi(10), dpi(8))
 +        }
 +        listOf("홈", "뽀모도로", "통계").forEachIndexed { i, label ->
 +            val b = tv(label, 15f, C_SUB, true).apply {
 +                gravity = Gravity.CENTER
-+                setPadding(0, dpi(14), 0, dpi(14))
-+                setOnClickListener { selectTab(i) }
++                setPadding(0, dpi(10), 0, dpi(10))
++                setOnClickListener {
++                    it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
++                    selectTab(i)
++                }
 +            }
 +            navButtons.add(b)
-+            nav.addView(b, LinearLayout.LayoutParams(0, WRAP, 1f))
++            nav.addView(b, LinearLayout.LayoutParams(0, WRAP, 1f).apply {
++                leftMargin = dpi(4)
++                rightMargin = dpi(4)
++            })
 +        }
 +        root.addView(nav)
-+        setContentView(root)
-+        WindowCompat.getInsetsController(window, root).isAppearanceLightStatusBars = false
++        outer.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
++
++        banner = TextView(this).apply {
++            setTextColor(C_TEXT)
++            textSize = 15f
++            setPadding(dpi(18), dpi(14), dpi(18), dpi(14))
++            visibility = View.GONE
++            elevation = dp(8f)
++        }
++        outer.addView(banner, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply {
++            leftMargin = dpi(16)
++            rightMargin = dpi(16)
++            bottomMargin = dpi(84)
++        })
++
++        setContentView(outer)
++        WindowCompat.getInsetsController(window, outer).isAppearanceLightStatusBars = false
++        onBackPressedDispatcher.addCallback(this, backCallback)
 +
 +        tab = savedInstanceState?.getInt("tab", 0) ?: 0
 +        selectTab(tab)
@@ -947,16 +1761,19 @@ index 0000000..9e380d1
 +        super.onStart()
 +        visible = true
 +        openingInternal = false
++        backCallback.isEnabled = true
++        backCount = 0
 +        pomoCheck(System.currentTimeMillis(), feedback = false)
 +        if (store.witherNotice) {
 +            store.witherNotice = false
 +            AlertDialog.Builder(this)
 +                .setTitle("식물이 시들었어요")
 +                .setMessage("집중하는 동안 다른 앱으로 나가서 식물이 시들었어요. 그때까지 공부한 시간은 저장됐어요.")
-+                .setPositiveButton("확인", null)
++                .setPositiveButton("다시 심을게요", null)
 +                .show()
 +        }
 +        selectTab(tab)
++        syncRunningNotification()
 +        handler.removeCallbacks(ticker)
 +        handler.post(ticker)
 +    }
@@ -972,13 +1789,14 @@ index 0000000..9e380d1
 +        ) {
 +            witherNow()
 +        }
++        syncRunningNotification()
 +    }
 +
 +    private fun tick() {
 +        val now = System.currentTimeMillis()
 +        pomoCheck(now, feedback = true)
-+        updateDday(now)
-+        if (tab == 0 && builtForDay != StudyStore.dayKey(now)) {
++        updateHeader(now)
++        if (tab == 0 && builtForDay != store.dayKey(now)) {
 +            selectTab(0)
 +            return
 +        }
@@ -992,7 +1810,9 @@ index 0000000..9e380d1
 +    private fun selectTab(index: Int) {
 +        tab = index
 +        navButtons.forEachIndexed { i, b ->
-+            b.setTextColor(if (i == index) C_ACCENT else C_SUB)
++            val on = i == index
++            b.setTextColor(if (on) C_ACCENT else C_SUB)
++            b.background = if (on) rounded(withAlpha(C_ACCENT, 46), 14f) else null
 +        }
 +        content.removeAllViews()
 +        clearViewRefs()
@@ -1002,22 +1822,26 @@ index 0000000..9e380d1
 +            else -> buildHome()
 +        }
 +        content.addView(view, FrameLayout.LayoutParams(MATCH, MATCH))
-+        updateDday(System.currentTimeMillis())
++        updateHeader(System.currentTimeMillis())
 +        updateKeepScreen()
 +    }
 +
 +    private fun clearViewRefs() {
++        homeRing = null
 +        homeClock = null
 +        homeSubtitle = null
-+        goalBar = null
 +        goalText = null
 +        subjectTimeViews.clear()
 +        subjectPlayViews.clear()
++        subjectRows.clear()
++        paintedRunning = Long.MIN_VALUE
 +        pomoClock = null
 +        pomoPhaseText = null
 +        pomoCycleText = null
 +        pomoStartButton = null
++        pomoExtendButton = null
 +        pomoSpinner = null
++        pomoBar = null
 +        plantView = null
 +    }
 +
@@ -1027,8 +1851,7 @@ index 0000000..9e380d1
 +    }
 +
 +    private fun updateKeepScreen() {
-+        val busy = store.runningSubjectId >= 0 ||
-+            (store.pomoPhase != Phase.IDLE && !store.pomoPaused)
++        val busy = store.runningSubjectId >= 0 || (store.pomoPhase != Phase.IDLE && !store.pomoPaused)
 +        if (busy) {
 +            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 +        } else {
@@ -1036,37 +1859,133 @@ index 0000000..9e380d1
 +        }
 +    }
 +
-+    // ================================================================ D-day
++    private fun syncRunningNotification() {
++        if (!store.runningNotification) {
++            TimerNotifier.cancelRunning(this)
++            return
++        }
++        when {
++            store.runningSubjectId >= 0 ->
++                TimerNotifier.showRunning(this, "${store.subjectName(store.runningSubjectId)} 공부 중", store.runningStart, false)
++            store.pomoPhase != Phase.IDLE && !store.pomoPaused -> {
++                val title = if (store.pomoPhase == Phase.FOCUS) "${store.subjectName(store.pomoSubjectId)} 집중 중" else "휴식 중"
++                TimerNotifier.showRunning(this, title, store.pomoEndAt, true)
++            }
++            else -> TimerNotifier.cancelRunning(this)
++        }
++    }
 +
-+    private fun updateDday(now: Long) {
++    // ================================================================ back button
++
++    private fun onBackRequested() {
++        if (tab != 0) {
++            selectTab(0)
++            return
++        }
++        if (!store.backPlead) {
++            exitApp()
++            return
++        }
++        val nowUp = SystemClock.uptimeMillis()
++        if (nowUp - lastBackAt > 4000L) backCount = 0
++        lastBackAt = nowUp
++
++        val now = System.currentTimeMillis()
++        val goal = store.dailyGoalMin * 60_000L
++        val left = goal - store.timeOnDay(store.dayStart(now), now)
++        val focusing = store.pomoPhase == Phase.FOCUS && !store.pomoPaused
++        val messages = listOf(
++            if (focusing && store.focusGuard) "어, 지금 나가면 식물이 시들어요! 정말 갈 거예요?" else "어, 벌써 가요? 조금만 더 있다 가요",
++            if (left > 0) "오늘 목표까지 ${fmtKor(left)} 남았는데... 같이 조금만 더 해요" else "목표도 채웠는데, 조금만 더 같이 있다 가면 안 돼요?",
++            "식물이 계속 기다리고 있었단 말이에요... 진짜로 갈 거예요?",
++            "제발요... 딱 5분만, 5분만 더 공부해요. 네? 네??",
++            "흑... 알겠어요. 한 번만 더 누르면 정말 보내줄게요. 내일 꼭 와야 해요"
++        )
++        if (backCount < messages.size) {
++            backCount++
++            window.decorView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
++            showBanner(messages[backCount - 1], backCount)
++        } else {
++            showBanner("...잘 가요. 기다릴게요", 5)
++            handler.postDelayed({ exitApp() }, 650)
++        }
++    }
++
++    private fun exitApp() {
++        backCallback.isEnabled = false
++        onBackPressedDispatcher.onBackPressed()
++    }
++
++    // ================================================================ banner
++
++    private fun showBanner(text: String, level: Int = 0) {
++        handler.removeCallbacks(hideBanner)
++        banner.text = text
++        val bg = when (level) {
++            0 -> 0xFF23332C.toInt()
++            1 -> 0xFF2A3A2C.toInt()
++            2 -> 0xFF39402A.toInt()
++            3 -> 0xFF4A4026.toInt()
++            4 -> 0xFF553324.toInt()
++            else -> 0xFF5E2A2E.toInt()
++        }
++        banner.background = rounded(bg, 18f, withAlpha(Color.WHITE, 24))
++        if (banner.visibility != View.VISIBLE) {
++            banner.visibility = View.VISIBLE
++            banner.alpha = 0f
++            banner.translationY = dp(24f)
++        }
++        banner.animate().alpha(1f).translationY(0f).setDuration(200).start()
++        if (level > 0) {
++            val a = dp(3f + 3f * level)
++            ObjectAnimator.ofFloat(banner, View.TRANSLATION_X, 0f, a, -a, a * 0.7f, -a * 0.7f, a * 0.35f, 0f)
++                .setDuration(360L + 50L * level).start()
++        }
++        handler.postDelayed(hideBanner, if (level > 0) 3400L else 2400L)
++    }
++
++    // ================================================================ header / D-day
++
++    private fun updateHeader(now: Long) {
++        dateText.text = SimpleDateFormat("M월 d일 EEEE", Locale.KOREAN).format(Date(now))
 +        val date = store.ddayDate
 +        if (date <= 0L) {
 +            ddayText.text = "D-day 설정하기"
 +            ddayText.setTextColor(C_SUB)
 +            return
 +        }
-+        val diff = daysBetween(StudyStore.dayStart(now), StudyStore.dayStart(date))
++        val diff = daysBetween(calendarDay(now), calendarDay(date))
 +        val label = when {
 +            diff > 0 -> "D-$diff"
 +            diff == 0 -> "D-DAY"
 +            else -> "D+${-diff}"
 +        }
-+        val name = store.ddayName.ifBlank { "D-day" }
-+        ddayText.text = "$name  $label"
++        ddayText.text = "${store.ddayName.ifBlank { "D-day" }}  $label"
 +        ddayText.setTextColor(C_WARN)
 +    }
 +
-+    private fun daysBetween(fromDayStart: Long, toDayStart: Long): Int {
++    private fun calendarDay(ms: Long): Long {
++        val c = Calendar.getInstance()
++        c.timeInMillis = ms
++        c.set(Calendar.HOUR_OF_DAY, 0)
++        c.set(Calendar.MINUTE, 0)
++        c.set(Calendar.SECOND, 0)
++        c.set(Calendar.MILLISECOND, 0)
++        return c.timeInMillis
++    }
++
++    private fun daysBetween(from: Long, to: Long): Int {
++        val a = Calendar.getInstance()
++        a.timeInMillis = from
 +        var days = 0
-+        var cursor = fromDayStart
-+        if (toDayStart >= fromDayStart) {
-+            while (cursor < toDayStart && days < 20000) {
-+                cursor = StudyStore.addDays(cursor, 1)
++        if (to >= from) {
++            while (a.timeInMillis < to && days < 20000) {
++                a.add(Calendar.DAY_OF_MONTH, 1)
 +                days++
 +            }
 +        } else {
-+            while (cursor > toDayStart && days > -20000) {
-+                cursor = StudyStore.addDays(cursor, -1)
++            while (a.timeInMillis > to && days > -20000) {
++                a.add(Calendar.DAY_OF_MONTH, -1)
 +                days--
 +            }
 +        }
@@ -1091,58 +2010,72 @@ index 0000000..9e380d1
 +                .setPositiveButton("저장") { _, _ ->
 +                    store.ddayName = input.text.toString().trim()
 +                    store.ddayDate = picked.timeInMillis
-+                    updateDday(System.currentTimeMillis())
++                    updateHeader(System.currentTimeMillis())
 +                }
 +                .setNeutralButton("D-day 지우기") { _, _ ->
 +                    store.ddayDate = 0L
-+                    updateDday(System.currentTimeMillis())
++                    updateHeader(System.currentTimeMillis())
 +                }
 +                .setNegativeButton("취소", null)
 +                .show()
 +        }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).show()
 +    }
 +
-+    // ================================================================ home (subject stopwatch)
++    // ================================================================ home
 +
 +    private fun buildHome(): View {
 +        val now = System.currentTimeMillis()
-+        builtForDay = StudyStore.dayKey(now)
++        builtForDay = store.dayKey(now)
 +        val col = column()
 +
-+        val clockCard = card().apply { gravity = Gravity.CENTER_HORIZONTAL }
-+        clockCard.addView(tv("오늘 공부 시간", 14f, C_SUB))
-+        homeClock = tv("0:00:00", 50f, C_TEXT, true).apply {
-+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-+            setPadding(0, dpi(4), 0, dpi(4))
-+            setOnLongClickListener { openHidden(); true }
++        // Goal ring with today's total in the middle
++        val ringCard = card().apply { gravity = Gravity.CENTER_HORIZONTAL }
++        val ringBox = FrameLayout(this)
++        val ring = RingView(this).apply { strokeDp = 13f }
++        homeRing = ring
++        ringBox.addView(ring, FrameLayout.LayoutParams(MATCH, MATCH))
++        val inner = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            gravity = Gravity.CENTER
 +        }
-+        clockCard.addView(homeClock)
-+        homeSubtitle = tv("", 14f, C_ACCENT, true)
-+        clockCard.addView(homeSubtitle)
-+        goalBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-+            max = 1000
-+            progressTintList = ColorStateList.valueOf(C_ACCENT)
-+            progressBackgroundTintList = ColorStateList.valueOf(C_LINE)
-+        }
-+        clockCard.addView(goalBar, lp(MATCH, dpi(10), 14))
-+        goalText = tv("", 13f, C_SUB)
-+        clockCard.addView(goalText, lp(WRAP, WRAP, 6))
-+        col.addView(clockCard, lp())
++        inner.addView(tv("오늘 공부", 14f, C_SUB))
++        homeClock = numberText("0:00:00", 40f).apply { setPadding(0, dpi(2), 0, dpi(2)) }
++        inner.addView(homeClock)
++        homeSubtitle = tv("", 13f, C_ACCENT, true).apply { gravity = Gravity.CENTER }
++        inner.addView(homeSubtitle)
++        ringBox.addView(inner, FrameLayout.LayoutParams(MATCH, MATCH))
++        ringBox.setOnLongClickListener { openHidden(); true }
++        ringCard.addView(ringBox, LinearLayout.LayoutParams(dpi(232), dpi(232)))
++        goalText = tv("", 13f, C_SUB).apply { gravity = Gravity.CENTER }
++        ringCard.addView(goalText, lp(MATCH, WRAP, 10))
++        col.addView(ringCard, lp())
 +
++        // Subjects
 +        col.addView(sectionTitle("과목"), lp(top = 22))
 +        for (s in store.subjects) col.addView(subjectRow(s), lp(top = 8))
 +        col.addView(btn("+ 과목 추가", false) { editSubject(null) }, lp(top = 10))
 +
++        // To-dos
 +        col.addView(sectionTitle("오늘 할 일"), lp(top = 26))
 +        val todayTodos = store.todos.filter { it.day == builtForDay }
++        val yesterdayKey = store.dayKey(store.addDays(store.dayStart(now), -1))
++        val leftover = store.todos.filter { it.day == yesterdayKey && !it.done }
++        if (leftover.isNotEmpty() && !store.wasCarried(builtForDay)) {
++            col.addView(btn("어제 못 한 일 ${leftover.size}개 가져오기", false) {
++                for (t in leftover) store.todos.add(Todo(store.newId(), builtForDay, t.subjectId, t.text, false))
++                store.markCarried(builtForDay)
++                store.saveTodos()
++                selectTab(0)
++            }, lp(top = 8))
++        }
 +        if (todayTodos.isEmpty()) {
-+            col.addView(tv("오늘 할 일을 적어두면 체크하면서 공부할 수 있어요.", 13f, C_SUB), lp(top = 6))
++            col.addView(tv("오늘 할 일을 적어두면 체크하면서 공부할 수 있어요.", 13f, C_SUB), lp(top = 8))
 +        }
 +        for (t in todayTodos) col.addView(todoRow(t), lp(top = 6))
 +        col.addView(btn("+ 할 일 추가", false) { addTodo() }, lp(top = 10))
 +
 +        col.addView(
-+            tv("과목을 누르면 스톱워치가 시작되고, 다시 누르면 멈춰요. 과목을 길게 누르면 이름과 색을 바꿀 수 있어요.", 12f, C_SUB),
++            tv("과목을 누르면 스톱워치가 시작되고 다시 누르면 멈춰요. 길게 누르면 이름, 색, 순서를 바꿀 수 있어요.", 12f, C_SUB),
 +            lp(top = 22)
 +        )
 +
@@ -1154,22 +2087,28 @@ index 0000000..9e380d1
 +        val row = LinearLayout(this).apply {
 +            orientation = LinearLayout.HORIZONTAL
 +            gravity = Gravity.CENTER_VERTICAL
-+            background = rounded(C_CARD)
 +            setPadding(dpi(14), dpi(12), dpi(12), dpi(12))
 +        }
-+        row.addView(View(this).apply { background = rounded(s.color, 5f) }, LinearLayout.LayoutParams(dpi(8), dpi(30)))
-+        row.addView(tv(s.name, 17f, C_TEXT, true).apply { setPadding(dpi(12), 0, dpi(8), 0) }, LinearLayout.LayoutParams(0, WRAP, 1f))
-+        val time = tv("0:00:00", 16f, C_SUB).apply { typeface = Typeface.MONOSPACE }
++        row.addView(View(this).apply { background = rounded(s.color, 5f) }, LinearLayout.LayoutParams(dpi(6), dpi(34)))
++        row.addView(tv(s.name, 17f, C_TEXT, true).apply { setPadding(dpi(14), 0, dpi(8), 0) }, LinearLayout.LayoutParams(0, WRAP, 1f))
++        val time = numberText("0:00:00", 17f, C_SUB, bold = false)
 +        row.addView(time)
-+        val play = tv("▶", 16f, Color.WHITE, true).apply {
++        val play = tv("▶", 15f, Color.WHITE, true).apply {
 +            gravity = Gravity.CENTER
-+            background = rounded(s.color, 22f)
-+            setOnClickListener { toggleSubject(s.id) }
++            background = pressable(rounded(s.color, 22f), 22f)
++            setOnClickListener {
++                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
++                toggleSubject(s.id)
++            }
 +        }
 +        row.addView(play, LinearLayout.LayoutParams(dpi(44), dpi(44)).apply { leftMargin = dpi(12) })
 +        subjectTimeViews[s.id] = time
 +        subjectPlayViews[s.id] = play
-+        row.setOnClickListener { toggleSubject(s.id) }
++        subjectRows[s.id] = row
++        row.setOnClickListener {
++            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
++            toggleSubject(s.id)
++        }
 +        row.setOnLongClickListener { editSubject(s); true }
 +        return row
 +    }
@@ -1178,7 +2117,7 @@ index 0000000..9e380d1
 +        val row = LinearLayout(this).apply {
 +            orientation = LinearLayout.HORIZONTAL
 +            gravity = Gravity.CENTER_VERTICAL
-+            background = rounded(C_CARD)
++            background = pressable(rounded(C_CARD), 16f)
 +            setPadding(dpi(6), dpi(4), dpi(12), dpi(4))
 +        }
 +        val label = tv("", 15f, C_TEXT)
@@ -1193,21 +2132,27 @@ index 0000000..9e380d1
 +        val box = CheckBox(this).apply {
 +            isChecked = t.done
 +            buttonTintList = ColorStateList.valueOf(C_ACCENT)
-+            setOnCheckedChangeListener { _, checked ->
++            setOnCheckedChangeListener { v, checked ->
++                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
 +                t.done = checked
 +                store.saveTodos()
 +                style(checked)
++                if (checked && store.todos.filter { it.day == t.day }.all { it.done }) {
++                    showBanner("오늘 할 일을 모두 끝냈어요! 대단해요")
++                }
 +            }
 +        }
 +        row.addView(box)
 +        if (t.subjectId >= 0) {
-+            row.addView(View(this).apply { background = rounded(store.subjectColor(t.subjectId), 4f) }, LinearLayout.LayoutParams(dpi(6), dpi(20)).apply { rightMargin = dpi(8) })
++            row.addView(View(this).apply { background = rounded(store.subjectColor(t.subjectId), 4f) },
++                LinearLayout.LayoutParams(dpi(6), dpi(20)).apply { rightMargin = dpi(8) })
 +            label.text = "${store.subjectName(t.subjectId)} · ${t.text}"
 +        } else {
 +            label.text = t.text
 +        }
 +        style(t.done)
 +        row.addView(label, LinearLayout.LayoutParams(0, WRAP, 1f))
++        row.setOnClickListener { box.isChecked = !box.isChecked }
 +        row.setOnLongClickListener {
 +            AlertDialog.Builder(this)
 +                .setMessage("이 할 일을 지울까요?")
@@ -1225,39 +2170,49 @@ index 0000000..9e380d1
 +
 +    private fun updateHome(now: Long) {
 +        val clock = homeClock ?: return
-+        val dayStart = StudyStore.dayStart(now)
++        val dayStart = store.dayStart(now)
 +        val total = store.timeOnDay(dayStart, now)
 +        clock.text = fmtHms(total)
 +
 +        val running = store.runningSubjectId
 +        homeSubtitle?.text = when {
 +            running >= 0 -> "${store.subjectName(running)} 공부 중"
-+            store.pomoPhase == Phase.FOCUS && !store.pomoPaused -> "${store.subjectName(store.pomoSubjectId)} 뽀모도로 집중 중"
-+            else -> "과목을 눌러 시작하세요"
++            store.pomoPhase == Phase.FOCUS && !store.pomoPaused -> "${store.subjectName(store.pomoSubjectId)} 집중 중"
++            else -> "과목을 눌러 시작"
 +        }
++        homeSubtitle?.setTextColor(if (running >= 0) store.subjectColor(running) else C_ACCENT)
 +
 +        val goal = store.dailyGoalMin * 60_000L
-+        val permille = if (goal > 0) (total * 1000 / goal).coerceAtMost(1000L).toInt() else 0
-+        goalBar?.progress = permille
++        homeRing?.progress = if (goal > 0) (total.toFloat() / goal) else 0f
++        homeRing?.color = if (total >= goal) C_WARN else C_ACCENT
++        val pct = if (goal > 0) (total * 100 / goal) else 0L
 +        goalText?.text = if (total >= goal && goal > 0) {
 +            "오늘 목표 ${fmtMinutes(store.dailyGoalMin)} 달성!"
 +        } else {
-+            "목표 ${fmtMinutes(store.dailyGoalMin)} 중 ${permille / 10}% · 남은 시간 ${fmtKor(goal - total)}"
++            "목표 ${fmtMinutes(store.dailyGoalMin)} 중 $pct% · ${fmtKor(goal - total)} 남음"
 +        }
 +
 +        for ((id, v) in subjectTimeViews) {
 +            v.text = fmtHms(store.timeOnDay(dayStart, now, id))
 +            v.setTextColor(if (id == running) C_TEXT else C_SUB)
 +        }
-+        for ((id, v) in subjectPlayViews) {
-+            v.text = if (id == running) "■" else "▶"
++        for ((id, v) in subjectPlayViews) v.text = if (id == running) "■" else "▶"
++        if (paintedRunning != running) {
++            paintedRunning = running
++            for ((id, row) in subjectRows) {
++                row.background = if (id == running) {
++                    pressable(rounded(withAlpha(store.subjectColor(id), 40), 16f, store.subjectColor(id)), 16f)
++                } else {
++                    pressable(rounded(C_CARD), 16f)
++                }
++            }
 +        }
 +    }
 +
 +    private fun toggleSubject(id: Long) {
 +        val now = System.currentTimeMillis()
 +        if (store.pomoPhase != Phase.IDLE && !store.pomoPaused) {
-+            toast("뽀모도로가 진행 중이에요. 먼저 멈춰주세요.")
++            showBanner("뽀모도로가 진행 중이에요. 먼저 멈춰주세요.")
 +            return
 +        }
 +        val running = store.runningSubjectId
@@ -1267,9 +2222,11 @@ index 0000000..9e380d1
 +            store.runningStart = 0L
 +        }
 +        if (running != id) {
++            askNotificationPermission()
 +            store.runningSubjectId = id
 +            store.runningStart = now
 +        }
++        syncRunningNotification()
 +        updateHome(now)
 +        updateKeepScreen()
 +    }
@@ -1310,6 +2267,19 @@ index 0000000..9e380d1
 +        refreshSwatches()
 +        box.addView(swatchRow, lp(top = 14))
 +
++        if (subject != null) {
++            val moveRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++            moveRow.addView(btn("▲ 위로", false) {
++                store.moveSubject(subject, -1)
++                showBanner("'${subject.name}'을(를) 위로 옮겼어요")
++            }, LinearLayout.LayoutParams(0, WRAP, 1f).apply { rightMargin = dpi(6) })
++            moveRow.addView(btn("▼ 아래로", false) {
++                store.moveSubject(subject, 1)
++                showBanner("'${subject.name}'을(를) 아래로 옮겼어요")
++            }, LinearLayout.LayoutParams(0, WRAP, 1f))
++            box.addView(moveRow, lp(top = 16))
++        }
++
 +        val builder = AlertDialog.Builder(this)
 +            .setTitle(if (subject == null) "과목 추가" else "과목 수정")
 +            .setView(box)
@@ -1323,9 +2293,9 @@ index 0000000..9e380d1
 +                    subject.color = chosen
 +                }
 +                store.saveSubjects()
-+                selectTab(tab)
 +            }
-+            .setNegativeButton("취소", null)
++            .setNegativeButton("닫기", null)
++            .setOnDismissListener { selectTab(tab) }
 +        if (subject != null) {
 +            builder.setNeutralButton("삭제") { _, _ ->
 +                AlertDialog.Builder(this)
@@ -1335,6 +2305,7 @@ index 0000000..9e380d1
 +                            store.addSession(subject.id, store.runningStart, System.currentTimeMillis())
 +                            store.runningSubjectId = -1L
 +                            store.runningStart = 0L
++                            syncRunningNotification()
 +                        }
 +                        store.subjects.remove(subject)
 +                        store.saveSubjects()
@@ -1369,7 +2340,7 @@ index 0000000..9e380d1
 +                if (text.isEmpty()) return@setPositiveButton
 +                val pos = spinner.selectedItemPosition
 +                val sid = if (pos <= 0) -1L else store.subjects[pos - 1].id
-+                store.todos.add(Todo(store.newId(), StudyStore.dayKey(System.currentTimeMillis()), sid, text, false))
++                store.todos.add(Todo(store.newId(), store.dayKey(System.currentTimeMillis()), sid, text, false))
 +                store.saveTodos()
 +                selectTab(0)
 +            }
@@ -1384,46 +2355,70 @@ index 0000000..9e380d1
 +        val col = column()
 +
 +        val main = card().apply { gravity = Gravity.CENTER_HORIZONTAL }
-+        pomoPhaseText = tv("", 16f, C_ACCENT, true)
++        pomoPhaseText = tv("", 14f, C_ACCENT, true).apply {
++            setPadding(dpi(14), dpi(6), dpi(14), dpi(6))
++        }
 +        main.addView(pomoPhaseText)
-+        plantView = PlantView(this)
-+        main.addView(plantView, lp(dpi(170), dpi(170), 6))
-+        pomoClock = tv("25:00", 54f, C_TEXT, true).apply {
-+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
++        val plant = Plant3DView(this)
++        plantView = plant
++        main.addView(plant, lp(MATCH, dpi(250), 4))
++        main.addView(tv("식물을 손가락으로 돌려볼 수 있어요", 11f, C_SUB))
++        pomoClock = numberText("25:00", 54f).apply {
++            setPadding(0, dpi(6), 0, 0)
 +            setOnLongClickListener { openHidden(); true }
 +        }
 +        main.addView(pomoClock)
-+        pomoCycleText = tv("", 14f, C_SUB)
-+        main.addView(pomoCycleText, lp(WRAP, WRAP, 4))
++        val bar = HBarView(this)
++        pomoBar = bar
++        main.addView(bar, lp(dpi(200), dpi(6), 6))
++        pomoCycleText = tv("", 13f, C_SUB)
++        main.addView(pomoCycleText, lp(WRAP, WRAP, 10))
 +        col.addView(main, lp())
 +
-+        col.addView(sectionTitle("과목"), lp(top = 18))
++        // Controls: stop · start · skip
++        val controls = LinearLayout(this).apply {
++            orientation = LinearLayout.HORIZONTAL
++            gravity = Gravity.CENTER_VERTICAL
++        }
++        controls.addView(btn("그만", false) { pomoStop() }, LinearLayout.LayoutParams(0, dpi(56), 1f))
++        val start = tv("시작", 17f, Color.WHITE, true).apply {
++            gravity = Gravity.CENTER
++            background = pressable(rounded(C_ACCENT, 40f), 40f)
++            setOnClickListener {
++                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
++                pomoToggle()
++            }
++        }
++        pomoStartButton = start
++        controls.addView(start, LinearLayout.LayoutParams(0, dpi(72), 1.4f).apply {
++            leftMargin = dpi(10)
++            rightMargin = dpi(10)
++        })
++        controls.addView(btn("건너뛰기", false) { pomoSkip() }, LinearLayout.LayoutParams(0, dpi(56), 1f))
++        col.addView(controls, lp(top = 16))
++
++        val extend = btn("+5분 더 집중", false) { pomoExtend() }
++        pomoExtendButton = extend
++        col.addView(extend, lp(top = 10))
++
++        col.addView(sectionTitle("과목"), lp(top = 22))
 +        val names = store.subjects.map { it.name }
 +        val spinner = Spinner(this).apply {
 +            adapter = textAdapter(if (names.isEmpty()) listOf("과목을 먼저 추가하세요") else names)
 +            background = rounded(C_CARD)
-+            setPadding(dpi(12), dpi(10), dpi(12), dpi(10))
++            setPadding(dpi(12), dpi(12), dpi(12), dpi(12))
 +            val idx = store.subjects.indexOfFirst { it.id == store.pomoSubjectId }
 +            if (idx >= 0) setSelection(idx)
 +        }
 +        pomoSpinner = spinner
 +        col.addView(spinner, lp(top = 8))
 +
-+        val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-+        controls.addView(btn("그만", false) { pomoStop() }, LinearLayout.LayoutParams(0, dpi(56), 1f).apply { rightMargin = dpi(6) })
-+        controls.addView(btn("건너뛰기", false) { pomoSkip() }, LinearLayout.LayoutParams(0, dpi(56), 1f).apply { rightMargin = dpi(6) })
-+        val start = btn("시작", true) { pomoToggle() }
-+        pomoStartButton = start
-+        controls.addView(start, LinearLayout.LayoutParams(0, dpi(56), 2f))
-+        col.addView(controls, lp(top = 18))
-+
-+        col.addView(sectionTitle("설정"), lp(top = 24))
-+        val summary = card()
-+        summary.addView(tv("집중 ${store.focusMin}분 · 짧은 휴식 ${store.shortBreakMin}분 · 긴 휴식 ${store.longBreakMin}분", 15f, C_TEXT, true))
++        col.addView(sectionTitle("설정"), lp(top = 22))
++        val summary = card().apply { background = pressable(rounded(C_CARD), 16f) }
++        summary.addView(tv("집중 ${store.focusMin}분 · 휴식 ${store.shortBreakMin}분 · 긴 휴식 ${store.longBreakMin}분", 15f, C_TEXT, true))
 +        summary.addView(tv("집중 ${store.longEvery}번마다 긴 휴식 · 눌러서 바꾸기", 13f, C_SUB), lp(top = 4))
 +        summary.setOnClickListener { editPomodoro() }
 +        col.addView(summary, lp(top = 8))
-+
 +        col.addView(switchRow("다음 단계 자동 시작", "집중과 휴식이 끝나면 바로 이어서 시작해요", store.autoStart) {
 +            store.autoStart = it
 +        }, lp(top = 8))
@@ -1439,7 +2434,7 @@ index 0000000..9e380d1
 +        val row = LinearLayout(this).apply {
 +            orientation = LinearLayout.HORIZONTAL
 +            gravity = Gravity.CENTER_VERTICAL
-+            background = rounded(C_CARD)
++            background = pressable(rounded(C_CARD), 16f)
 +            setPadding(dpi(16), dpi(12), dpi(12), dpi(12))
 +        }
 +        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1471,32 +2466,38 @@ index 0000000..9e380d1
 +            else -> (store.pomoEndAt - now).coerceAtLeast(0L)
 +        }
 +        clock.text = fmtCountdown(remaining)
++        val elapsedFrac = if (len > 0) ((len - remaining).toFloat() / len).coerceIn(0f, 1f) else 0f
 +
 +        val (label, color) = when (phase) {
-+            Phase.FOCUS -> (if (paused) "집중 (멈춤)" else "집중 중") to C_ACCENT
-+            Phase.SHORT -> (if (paused) "짧은 휴식 (대기)" else "짧은 휴식") to C_WARN
-+            Phase.LONG -> (if (paused) "긴 휴식 (대기)" else "긴 휴식") to C_WARN
-+            else -> (if (store.plantWithered) "식물이 시들었어요. 다시 심어볼까요?" else "씨앗을 심을 준비 완료") to C_SUB
++            Phase.FOCUS -> (if (paused) "집중 · 멈춤" else "집중 중") to C_ACCENT
++            Phase.SHORT -> (if (paused) "짧은 휴식 · 대기" else "짧은 휴식") to C_WARN
++            Phase.LONG -> (if (paused) "긴 휴식 · 대기" else "긴 휴식") to C_WARN
++            else -> (if (store.plantWithered) "식물이 시들었어요" else "씨앗을 심을 준비 완료") to C_SUB
 +        }
 +        pomoPhaseText?.text = label
 +        pomoPhaseText?.setTextColor(color)
++        pomoPhaseText?.background = rounded(withAlpha(color, 40), 16f)
++
++        pomoBar?.let {
++            it.fraction = if (phase == Phase.IDLE) 0f else elapsedFrac
++            it.color = color
++            it.invalidate()
++        }
 +
 +        plantView?.let {
 +            it.withered = phase == Phase.IDLE && store.plantWithered
++            it.animateGrowth = phase == Phase.FOCUS && !paused
 +            it.progress = when (phase) {
-+                Phase.FOCUS -> if (len > 0) (len - remaining).toFloat() / len else 0f
++                Phase.FOCUS -> elapsedFrac
 +                Phase.SHORT, Phase.LONG -> 1f
-+                else -> if (store.plantWithered) 0.6f else 0f
++                else -> if (store.plantWithered) 0.7f else 0f
 +            }
 +        }
 +
 +        val every = store.longEvery.coerceAtLeast(1)
-+        val doneInSet = when {
-+            phase == Phase.LONG -> every
-+            else -> store.pomoCycle % every
-+        }
++        val doneInSet = if (phase == Phase.LONG) every else store.pomoCycle % every
 +        val dots = (0 until every).joinToString(" ") { if (it < doneInSet) "●" else "○" }
-+        pomoCycleText?.text = "$dots    오늘 ${store.pomoCount(StudyStore.dayKey(now))}회 완료"
++        pomoCycleText?.text = "$dots    오늘 ${store.pomoCount(store.dayKey(now))}회 완료"
 +
 +        pomoStartButton?.text = when {
 +            phase == Phase.IDLE -> "시작"
@@ -1504,6 +2505,7 @@ index 0000000..9e380d1
 +            store.pomoRemaining >= len -> if (phase == Phase.FOCUS) "집중 시작" else "휴식 시작"
 +            else -> "계속"
 +        }
++        pomoExtendButton?.visibility = if (phase == Phase.FOCUS) View.VISIBLE else View.GONE
 +        pomoSpinner?.isEnabled = phase == Phase.IDLE
 +    }
 +
@@ -1513,8 +2515,9 @@ index 0000000..9e380d1
 +            completePhase(now, natural = true)
 +            if (feedback) {
 +                TimerNotifier.vibrate(this)
-+                toast(if (finished == Phase.FOCUS) "집중 끝! 잠깐 쉬어요" else "휴식 끝! 다시 집중해요")
++                showBanner(if (finished == Phase.FOCUS) "집중 끝! 식물이 다 자랐어요. 잠깐 쉬어요" else "휴식 끝! 다시 집중해볼까요?")
 +            }
++            syncRunningNotification()
 +            if (tab == 0) updateHome(now)
 +        }
 +    }
@@ -1530,7 +2533,7 @@ index 0000000..9e380d1
 +            var next = Phase.SHORT
 +            if (natural) {
 +                store.pomoCycle = store.pomoCycle + 1
-+                store.incPomo(StudyStore.dayKey(endAt))
++                store.incPomo(store.dayKey(endAt))
 +                if (store.pomoCycle % store.longEvery.coerceAtLeast(1) == 0) next = Phase.LONG
 +            }
 +            beginPhase(next, now, natural)
@@ -1553,20 +2556,24 @@ index 0000000..9e380d1
 +        }
 +    }
 +
++    private fun stopStopwatchIfRunning(now: Long) {
++        if (store.runningSubjectId >= 0) {
++            store.addSession(store.runningSubjectId, store.runningStart, now)
++            store.runningSubjectId = -1L
++            store.runningStart = 0L
++        }
++    }
++
 +    private fun pomoToggle() {
 +        val now = System.currentTimeMillis()
 +        val phase = store.pomoPhase
 +        if (phase == Phase.IDLE) {
 +            val pos = pomoSpinner?.selectedItemPosition ?: 0
 +            if (store.subjects.isEmpty() || pos < 0 || pos >= store.subjects.size) {
-+                toast("홈에서 과목을 먼저 추가해주세요")
++                showBanner("홈에서 과목을 먼저 추가해주세요")
 +                return
 +            }
-+            if (store.runningSubjectId >= 0) {
-+                store.addSession(store.runningSubjectId, store.runningStart, now)
-+                store.runningSubjectId = -1L
-+                store.runningStart = 0L
-+            }
++            stopStopwatchIfRunning(now)
 +            askNotificationPermission()
 +            store.pomoSubjectId = store.subjects[pos].id
 +            store.pomoCycle = 0
@@ -1577,12 +2584,9 @@ index 0000000..9e380d1
 +            store.pomoEndAt = now + len
 +            store.pomoFocusStart = now
 +            PomodoroAlarmReceiver.schedule(this, now + len, Phase.FOCUS)
++            showBanner("씨앗을 심었어요. ${store.focusMin}분 동안 잘 키워봐요")
 +        } else if (store.pomoPaused) {
-+            if (phase == Phase.FOCUS && store.runningSubjectId >= 0) {
-+                store.addSession(store.runningSubjectId, store.runningStart, now)
-+                store.runningSubjectId = -1L
-+                store.runningStart = 0L
-+            }
++            if (phase == Phase.FOCUS) stopStopwatchIfRunning(now)
 +            val remaining = store.pomoRemaining
 +            store.pomoPaused = false
 +            store.pomoEndAt = now + remaining
@@ -1597,17 +2601,31 @@ index 0000000..9e380d1
 +            }
 +            PomodoroAlarmReceiver.cancel(this)
 +        }
++        syncRunningNotification()
 +        updatePomo(now)
 +        updateKeepScreen()
++    }
++
++    private fun pomoExtend() {
++        if (store.pomoPhase != Phase.FOCUS) return
++        val now = System.currentTimeMillis()
++        if (store.pomoPaused) {
++            store.pomoRemaining = store.pomoRemaining + 5 * 60_000L
++        } else {
++            store.pomoEndAt = store.pomoEndAt + 5 * 60_000L
++            PomodoroAlarmReceiver.schedule(this, store.pomoEndAt, Phase.FOCUS)
++        }
++        showBanner("5분 더 집중해요")
++        syncRunningNotification()
++        updatePomo(now)
 +    }
 +
 +    private fun pomoSkip() {
 +        if (store.pomoPhase == Phase.IDLE) return
 +        val now = System.currentTimeMillis()
-+        if (store.pomoPhase == Phase.FOCUS && store.pomoPaused) {
-+            store.pomoFocusStart = 0L
-+        }
++        if (store.pomoPhase == Phase.FOCUS && store.pomoPaused) store.pomoFocusStart = 0L
 +        completePhase(now, natural = false)
++        syncRunningNotification()
 +        updatePomo(now)
 +        updateKeepScreen()
 +    }
@@ -1623,6 +2641,7 @@ index 0000000..9e380d1
 +        store.pomoPaused = false
 +        store.pomoCycle = 0
 +        PomodoroAlarmReceiver.cancel(this)
++        syncRunningNotification()
 +        updatePomo(now)
 +        updateKeepScreen()
 +    }
@@ -1636,7 +2655,7 @@ index 0000000..9e380d1
 +        store.pomoCycle = 0
 +        store.plantWithered = true
 +        store.witherNotice = true
-+        store.incWither(StudyStore.dayKey(now))
++        store.incWither(store.dayKey(now))
 +        PomodoroAlarmReceiver.cancel(this)
 +    }
 +
@@ -1656,7 +2675,7 @@ index 0000000..9e380d1
 +            gravity = Gravity.CENTER
 +            setPadding(dpi(8), dpi(12), dpi(8), 0)
 +        }
-+        fun column(label: String, p: NumberPicker): View {
++        fun pickerColumn(label: String, p: NumberPicker): View {
 +            val c = LinearLayout(this).apply {
 +                orientation = LinearLayout.VERTICAL
 +                gravity = Gravity.CENTER_HORIZONTAL
@@ -1669,10 +2688,10 @@ index 0000000..9e380d1
 +            c.addView(p)
 +            return c
 +        }
-+        row.addView(column("집중", focusPicker), LinearLayout.LayoutParams(0, WRAP, 1f))
-+        row.addView(column("짧은 휴식", shortPicker), LinearLayout.LayoutParams(0, WRAP, 1f))
-+        row.addView(column("긴 휴식", longPicker), LinearLayout.LayoutParams(0, WRAP, 1f))
-+        row.addView(column("긴 휴식 간격", everyPicker), LinearLayout.LayoutParams(0, WRAP, 1f))
++        row.addView(pickerColumn("집중", focusPicker), LinearLayout.LayoutParams(0, WRAP, 1f))
++        row.addView(pickerColumn("짧은 휴식", shortPicker), LinearLayout.LayoutParams(0, WRAP, 1f))
++        row.addView(pickerColumn("긴 휴식", longPicker), LinearLayout.LayoutParams(0, WRAP, 1f))
++        row.addView(pickerColumn("긴 휴식 간격", everyPicker), LinearLayout.LayoutParams(0, WRAP, 1f))
 +
 +        AlertDialog.Builder(this)
 +            .setTitle("뽀모도로 시간")
@@ -1682,7 +2701,7 @@ index 0000000..9e380d1
 +                store.shortBreakMin = shortValues[shortPicker.value]
 +                store.longBreakMin = longValues[longPicker.value]
 +                store.longEvery = everyValues[everyPicker.value]
-+                selectTab(1)
++                selectTab(tab)
 +            }
 +            .setNegativeButton("취소", null)
 +            .show()
@@ -1711,22 +2730,22 @@ index 0000000..9e380d1
 +
 +    private fun buildStats(): View {
 +        val now = System.currentTimeMillis()
-+        val today = StudyStore.dayStart(now)
-+        val tomorrow = StudyStore.nextDayStart(now)
-+        val todayKey = StudyStore.dayKey(now)
++        val today = store.dayStart(now)
++        val tomorrow = store.nextDayStart(now)
++        val todayKey = store.dayKey(now)
 +        val goal = store.dailyGoalMin * 60_000L
 +        val col = column()
 +
-+        // Today summary
 +        val segs = store.segmentsBetween(today, tomorrow, now)
 +        val total = segs.sumOf { it.duration }
 +        val longest = segs.maxOfOrNull { it.duration } ?: 0L
 +        val first = segs.minOfOrNull { it.start }
 +        val last = segs.maxOfOrNull { it.end }
 +
++        // Today summary
 +        col.addView(sectionTitle("오늘"), lp())
 +        val summary = card()
-+        summary.addView(tv(fmtHms(total), 36f, C_TEXT, true).apply { typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) })
++        summary.addView(numberText(fmtHms(total), 36f))
 +        val goalPct = if (goal > 0) (total * 100 / goal).coerceAtMost(999L) else 0L
 +        summary.addView(tv("목표 ${fmtMinutes(store.dailyGoalMin)}의 $goalPct%", 13f, C_SUB))
 +        val grid = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1741,6 +2760,55 @@ index 0000000..9e380d1
 +        summary.addView(grid2, lp(top = 10))
 +        col.addView(summary, lp(top = 8))
 +
++        // Planner grid
++        col.addView(sectionTitle("오늘 플래너"), lp(top = 22))
++        val plannerCard = card()
++        val gridView = TimeGridView(this)
++        gridView.startHour = store.dayStartHour
++        val cells = IntArray(144)
++        for (k in 0 until 144) {
++            val a = today + k * TEN_MIN
++            val b = a + TEN_MIN
++            val acc = HashMap<Long, Long>()
++            for (sg in segs) {
++                val o = minOf(sg.end, b) - maxOf(sg.start, a)
++                if (o > 0) acc[sg.subjectId] = (acc[sg.subjectId] ?: 0L) + o
++            }
++            val best = acc.maxByOrNull { it.value }
++            if (best != null && best.value >= 60_000L) cells[k] = store.subjectColor(best.key)
++        }
++        gridView.cells = cells
++        plannerCard.addView(gridView, lp())
++        plannerCard.addView(tv("한 칸이 10분이에요. 과목 색으로 칠해져요.", 12f, C_SUB), lp(top = 8))
++        col.addView(plannerCard, lp(top = 8))
++
++        // Today's records (editable)
++        col.addView(sectionTitle("오늘 기록"), lp(top = 22))
++        val recordsCard = card()
++        val todaySessions = store.sessions.filter { it.start >= today && it.start < tomorrow }.sortedBy { it.start }
++        if (todaySessions.isEmpty()) {
++            recordsCard.addView(tv("아직 끝난 기록이 없어요.", 14f, C_SUB))
++        }
++        for ((i, s) in todaySessions.withIndex()) {
++            val row = LinearLayout(this).apply {
++                orientation = LinearLayout.HORIZONTAL
++                gravity = Gravity.CENTER_VERTICAL
++                background = pressable(rounded(Color.TRANSPARENT, 10f), 10f)
++                setPadding(dpi(4), dpi(8), dpi(4), dpi(8))
++            }
++            row.addView(View(this).apply { background = rounded(store.subjectColor(s.subjectId), 4f) },
++                LinearLayout.LayoutParams(dpi(6), dpi(22)).apply { rightMargin = dpi(10) })
++            row.addView(tv("${fmtClock(s.start)} - ${fmtClock(s.end)}", 14f, C_TEXT).apply { fontFeatureSettings = "tnum" },
++                LinearLayout.LayoutParams(dpi(112), WRAP))
++            row.addView(tv(store.subjectName(s.subjectId), 14f, C_TEXT, true), LinearLayout.LayoutParams(0, WRAP, 1f))
++            row.addView(tv(fmtKor(s.duration), 14f, C_SUB))
++            row.setOnClickListener { editSession(s) }
++            recordsCard.addView(row, lp(top = if (i == 0) 0 else 2))
++        }
++        recordsCard.addView(btn("+ 기록 직접 추가", false) { addManualRecord() }, lp(top = 10))
++        recordsCard.addView(tv("타이머를 깜빡했으면 직접 넣고, 잘못 잰 기록은 눌러서 고쳐요.", 12f, C_SUB), lp(top = 6))
++        col.addView(recordsCard, lp(top = 8))
++
 +        // Today by subject
 +        col.addView(sectionTitle("오늘 과목별"), lp(top = 22))
 +        col.addView(subjectShare(segs), lp(top = 8))
@@ -1750,9 +2818,9 @@ index 0000000..9e380d1
 +        val weekCard = card()
 +        val labels = ArrayList<String>()
 +        val values = ArrayList<Long>()
-+        val weekStart = StudyStore.addDays(today, -6)
++        val weekStart = store.addDays(today, -6)
 +        for (i in 0 until 7) {
-+            val ds = StudyStore.addDays(weekStart, i)
++            val ds = store.addDays(weekStart, i)
 +            val c = Calendar.getInstance()
 +            c.timeInMillis = ds
 +            labels.add(if (i == 6) "오늘" else WEEKDAYS[c.get(Calendar.DAY_OF_WEEK) - 1])
@@ -1771,29 +2839,32 @@ index 0000000..9e380d1
 +        col.addView(sectionTitle("최근 7일 과목별"), lp(top = 22))
 +        col.addView(subjectShare(store.segmentsBetween(weekStart, tomorrow, now)), lp(top = 8))
 +
-+        // Month heatmap
++        // Month calendar
 +        val mc = Calendar.getInstance()
 +        mc.timeInMillis = today
 +        mc.set(Calendar.DAY_OF_MONTH, 1)
-+        val monthStart = StudyStore.dayStart(mc.timeInMillis)
++        val monthFirst = mc.timeInMillis
++        val monthStart = store.dayStart(monthFirst + store.dayStartHour * 3_600_000L)
 +        val daysInMonth = mc.getActualMaximum(Calendar.DAY_OF_MONTH)
 +        val dayValues = LongArray(daysInMonth)
 +        var goalDays = 0
 +        var monthTotal = 0L
 +        for (i in 0 until daysInMonth) {
-+            val ds = StudyStore.addDays(monthStart, i)
++            val ds = store.addDays(monthStart, i)
 +            if (ds > now) break
 +            dayValues[i] = store.timeOnDay(ds, now)
 +            monthTotal += dayValues[i]
 +            if (goal > 0 && dayValues[i] >= goal) goalDays++
 +        }
++        val todayCal = Calendar.getInstance()
++        todayCal.timeInMillis = today
 +        col.addView(sectionTitle("${mc.get(Calendar.MONTH) + 1}월 달력"), lp(top = 22))
 +        val monthCard = card()
 +        val heat = HeatmapView(this)
 +        heat.monthStart = monthStart
 +        heat.values = dayValues
 +        heat.goal = goal
-+        heat.todayIndex = Calendar.getInstance().get(Calendar.DAY_OF_MONTH) - 1
++        heat.todayIndex = todayCal.get(Calendar.DAY_OF_MONTH) - 1
 +        monthCard.addView(heat, lp())
 +        monthCard.addView(tv("이번 달 ${fmtKor(monthTotal)} · 목표 달성 ${goalDays}일 · 진할수록 목표에 가까워요", 13f, C_SUB), lp(top = 8))
 +        col.addView(monthCard, lp(top = 8))
@@ -1801,10 +2872,102 @@ index 0000000..9e380d1
 +        return scroll(col)
 +    }
 +
++    private fun editSession(s: Session) {
++        AlertDialog.Builder(this)
++            .setTitle("${fmtClock(s.start)} - ${fmtClock(s.end)} · ${store.subjectName(s.subjectId)}")
++            .setItems(arrayOf("과목 바꾸기", "이 기록 지우기")) { _, which ->
++                if (which == 0) {
++                    val names = store.subjects.map { it.name }.toTypedArray()
++                    if (names.isEmpty()) return@setItems
++                    AlertDialog.Builder(this)
++                        .setTitle("어느 과목이었나요?")
++                        .setItems(names) { _, idx ->
++                            store.changeSessionSubject(s, store.subjects[idx].id)
++                            selectTab(2)
++                        }
++                        .show()
++                } else {
++                    AlertDialog.Builder(this)
++                        .setMessage("이 기록을 지울까요?")
++                        .setPositiveButton("지우기") { _, _ ->
++                            store.removeSession(s)
++                            selectTab(2)
++                        }
++                        .setNegativeButton("취소", null)
++                        .show()
++                }
++            }
++            .setNegativeButton("닫기", null)
++            .show()
++    }
++
++    private fun addManualRecord() {
++        if (store.subjects.isEmpty()) {
++            showBanner("홈에서 과목을 먼저 추가해주세요")
++            return
++        }
++        val box = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(dpi(22), dpi(8), dpi(22), 0)
++        }
++        val spinner = Spinner(this).apply { adapter = textAdapter(store.subjects.map { it.name }) }
++        box.addView(spinner)
++        box.addView(TextView(this).apply { text = "시작 시각"; textSize = 13f }, lp(top = 12))
++        val time = TimePicker(this).apply {
++            setIs24HourView(true)
++            val c = Calendar.getInstance()
++            c.add(Calendar.HOUR_OF_DAY, -1)
++            hour = c.get(Calendar.HOUR_OF_DAY)
++            minute = c.get(Calendar.MINUTE)
++        }
++        box.addView(time)
++        box.addView(TextView(this).apply { text = "공부한 시간"; textSize = 13f }, lp(top = 8))
++        val durRow = LinearLayout(this).apply {
++            orientation = LinearLayout.HORIZONTAL
++            gravity = Gravity.CENTER
++        }
++        val hourValues = (0..9).toList()
++        val minuteValues = (0..11).map { it * 5 }
++        val hp = picker(hourValues, 1, "시간")
++        val mp = picker(minuteValues, 0, "분")
++        durRow.addView(hp)
++        durRow.addView(mp)
++        box.addView(durRow)
++
++        AlertDialog.Builder(this)
++            .setTitle("기록 직접 추가")
++            .setView(ScrollView(this).apply { addView(box) })
++            .setPositiveButton("추가") { _, _ ->
++                val now = System.currentTimeMillis()
++                val minutes = hourValues[hp.value] * 60 + minuteValues[mp.value]
++                if (minutes <= 0) {
++                    showBanner("공부한 시간을 정해주세요")
++                    return@setPositiveButton
++                }
++                val c = Calendar.getInstance()
++                c.timeInMillis = store.dayStart(now)
++                c.set(Calendar.HOUR_OF_DAY, time.hour)
++                c.set(Calendar.MINUTE, time.minute)
++                if (time.hour < store.dayStartHour) c.add(Calendar.DAY_OF_MONTH, 1)
++                val start = c.timeInMillis
++                if (start >= now) {
++                    showBanner("아직 오지 않은 시간이에요")
++                    return@setPositiveButton
++                }
++                val end = minOf(start + minutes * 60_000L, now)
++                val sid = store.subjects[spinner.selectedItemPosition.coerceIn(0, store.subjects.size - 1)].id
++                store.addSession(sid, start, end)
++                showBanner("${store.subjectName(sid)} ${fmtKor(end - start)} 기록했어요")
++                selectTab(2)
++            }
++            .setNegativeButton("취소", null)
++            .show()
++    }
++
 +    private fun stat(label: String, value: String): View {
 +        val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 +        c.addView(tv(label, 12f, C_SUB))
-+        c.addView(tv(value, 16f, C_TEXT, true), lp(top = 2))
++        c.addView(tv(value, 16f, C_TEXT, true).apply { fontFeatureSettings = "tnum" }, lp(top = 2))
 +        return c
 +    }
 +
@@ -1827,7 +2990,10 @@ index 0000000..9e380d1
 +            val bar = HBarView(this)
 +            bar.fraction = e.value.toFloat() / total
 +            bar.color = store.subjectColor(e.key)
-+            row.addView(bar, LinearLayout.LayoutParams(0, dpi(10), 1f).apply { leftMargin = dpi(6); rightMargin = dpi(10) })
++            row.addView(bar, LinearLayout.LayoutParams(0, dpi(10), 1f).apply {
++                leftMargin = dpi(6)
++                rightMargin = dpi(10)
++            })
 +            row.addView(tv("${fmtKor(e.value)} (${e.value * 100 / total}%)", 13f, C_SUB))
 +            c.addView(row, lp(top = if (i == 0) 0 else 10))
 +        }
@@ -1835,12 +3001,12 @@ index 0000000..9e380d1
 +    }
 +
 +    private fun streakDays(now: Long): Int {
-+        var day = StudyStore.dayStart(now)
-+        if (store.timeOnDay(day, now) < 60_000L) day = StudyStore.addDays(day, -1)
++        var day = store.dayStart(now)
++        if (store.timeOnDay(day, now) < 60_000L) day = store.addDays(day, -1)
 +        var streak = 0
 +        while (streak < 3650 && store.timeOnDay(day, now) >= 60_000L) {
 +            streak++
-+            day = StudyStore.addDays(day, -1)
++            day = store.addDays(day, -1)
 +        }
 +        return streak
 +    }
@@ -1857,6 +3023,11 @@ index 0000000..9e380d1
 +            "하루 목표 시간: ${fmtMinutes(store.dailyGoalMin)}",
 +            ddayLabel,
 +            "뽀모도로 시간",
++            "하루가 바뀌는 시각: ${hourLabel(store.dayStartHour)}",
++            "진행 중 알림 표시: ${if (store.runningNotification) "켜짐" else "꺼짐"}",
++            "뒤로 가기 붙잡기: ${if (store.backPlead) "켜짐" else "꺼짐"}",
++            "기록 백업 파일로 저장",
++            "백업 파일 불러오기",
 +            "공부 기록 모두 지우기"
 +        )
 +        AlertDialog.Builder(this)
@@ -1866,10 +3037,52 @@ index 0000000..9e380d1
 +                    0 -> editGoal()
 +                    1 -> editDday()
 +                    2 -> editPomodoro()
-+                    3 -> confirmClear()
++                    3 -> editDayStart()
++                    4 -> {
++                        store.runningNotification = !store.runningNotification
++                        if (store.runningNotification) askNotificationPermission()
++                        syncRunningNotification()
++                        showBanner("진행 중 알림을 ${if (store.runningNotification) "켰어요" else "껐어요"}")
++                    }
++                    5 -> {
++                        store.backPlead = !store.backPlead
++                        showBanner(if (store.backPlead) "이제 나갈 때 붙잡을게요" else "이제 순순히 보내드릴게요")
++                    }
++                    6 -> {
++                        openingInternal = true
++                        exportLauncher.launch("공부타이머_백업_${SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())}.json")
++                    }
++                    7 -> {
++                        openingInternal = true
++                        importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
++                    }
++                    8 -> confirmClear()
 +                }
 +            }
 +            .setNegativeButton("닫기", null)
++            .show()
++    }
++
++    private fun hourLabel(h: Int): String = if (h == 0) "자정" else "새벽 ${h}시"
++
++    private fun editDayStart() {
++        val values = (0..6).toList()
++        val p = NumberPicker(this).apply {
++            minValue = 0
++            maxValue = values.size - 1
++            displayedValues = values.map { hourLabel(it) }.toTypedArray()
++            value = store.dayStartHour.coerceIn(0, 6)
++            wrapSelectorWheel = false
++        }
++        AlertDialog.Builder(this)
++            .setTitle("하루가 바뀌는 시각")
++            .setMessage("늦게까지 공부한다면 새벽으로 바꾸세요. 그 시각 전까지는 전날 공부로 기록돼요.")
++            .setView(padded(p))
++            .setPositiveButton("저장") { _, _ ->
++                store.dayStartHour = values[p.value]
++                selectTab(tab)
++            }
++            .setNegativeButton("취소", null)
 +            .show()
 +    }
 +
@@ -1897,7 +3110,7 @@ index 0000000..9e380d1
 +    private fun confirmClear() {
 +        AlertDialog.Builder(this)
 +            .setTitle("공부 기록 지우기")
-+            .setMessage("지금까지의 공부 시간, 할 일, 뽀모도로 기록이 모두 지워져요. 과목과 설정은 남아요.")
++            .setMessage("지금까지의 공부 시간, 할 일, 뽀모도로 기록이 모두 지워져요. 과목과 설정은 남아요. 먼저 백업해두는 걸 추천해요.")
 +            .setPositiveButton("모두 지우기") { _, _ ->
 +                store.runningSubjectId = -1L
 +                store.runningStart = 0L
@@ -1907,6 +3120,7 @@ index 0000000..9e380d1
 +                store.pomoCycle = 0
 +                PomodoroAlarmReceiver.cancel(this)
 +                store.clearRecords()
++                syncRunningNotification()
 +                selectTab(tab)
 +            }
 +            .setNegativeButton("취소", null)
@@ -1927,6 +3141,14 @@ index 0000000..9e380d1
 +        }
 +    }
 +
++    private fun pressable(bg: Drawable, radiusDp: Float): Drawable {
++        val mask = GradientDrawable().apply {
++            setColor(Color.WHITE)
++            cornerRadius = dp(radiusDp)
++        }
++        return RippleDrawable(ColorStateList.valueOf(withAlpha(Color.WHITE, 40)), bg, mask)
++    }
++
 +    private fun tv(text: String, sizeSp: Float, color: Int = C_TEXT, bold: Boolean = false): TextView {
 +        return TextView(this).apply {
 +            this.text = text
@@ -1936,12 +3158,28 @@ index 0000000..9e380d1
 +        }
 +    }
 +
++    /** Large numbers: light weight with tabular digits so the clock does not jitter. */
++    private fun numberText(text: String, sizeSp: Float, color: Int = C_TEXT, bold: Boolean = true): TextView {
++        return TextView(this).apply {
++            this.text = text
++            textSize = sizeSp
++            setTextColor(color)
++            typeface = if (bold) Typeface.create("sans-serif", Typeface.BOLD) else Typeface.create("sans-serif-medium", Typeface.NORMAL)
++            fontFeatureSettings = "tnum"
++            includeFontPadding = false
++            gravity = Gravity.CENTER
++        }
++    }
++
 +    private fun btn(label: String, filled: Boolean, onClick: () -> Unit): TextView {
 +        return tv(label, 15f, if (filled) Color.WHITE else C_TEXT, true).apply {
 +            gravity = Gravity.CENTER
-+            background = if (filled) rounded(C_ACCENT, 14f) else rounded(C_CARD, 14f, C_LINE)
++            background = pressable(if (filled) rounded(C_ACCENT, 14f) else rounded(C_CARD, 14f, C_LINE), 14f)
 +            setPadding(dpi(12), dpi(12), dpi(12), dpi(12))
-+            setOnClickListener { onClick() }
++            setOnClickListener {
++                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
++                onClick()
++            }
 +        }
 +    }
 +
@@ -1956,18 +3194,21 @@ index 0000000..9e380d1
 +    private fun column(): LinearLayout {
 +        return LinearLayout(this).apply {
 +            orientation = LinearLayout.VERTICAL
-+            setPadding(dpi(16), dpi(8), dpi(16), dpi(24))
++            setPadding(dpi(16), dpi(8), dpi(16), dpi(28))
 +        }
 +    }
 +
 +    private fun scroll(child: View): View {
 +        return ScrollView(this).apply {
 +            isFillViewport = true
++            isVerticalScrollBarEnabled = false
 +            addView(child, ViewGroup.LayoutParams(MATCH, WRAP))
 +        }
 +    }
 +
-+    private fun sectionTitle(text: String): TextView = tv(text, 15f, C_SUB, true)
++    private fun sectionTitle(text: String): TextView = tv(text, 14f, C_SUB, true).apply {
++        setPadding(dpi(4), 0, 0, 0)
++    }
 +
 +    private fun lp(width: Int = MATCH, height: Int = WRAP, top: Int = 0): LinearLayout.LayoutParams {
 +        return LinearLayout.LayoutParams(width, height).apply { topMargin = dpi(top) }
@@ -1994,8 +3235,6 @@ index 0000000..9e380d1
 +        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
 +        return adapter
 +    }
-+
-+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
 +
 +    private fun fmtHms(ms: Long): String {
 +        val t = ms.coerceAtLeast(0L) / 1000
