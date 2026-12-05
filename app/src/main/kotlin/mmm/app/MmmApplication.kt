@@ -18,6 +18,7 @@ import mmm.app.live.LiveSession
 import mmm.app.player.LibraryRepository
 import mmm.app.player.PlayerConnection
 import mmm.app.sessioneq.SessionEqService
+import mmm.app.sori.SoriBundle
 import mmm.app.spotify.ExternalPlayback
 import mmm.eq.EqProfile
 
@@ -57,6 +58,9 @@ class MmmApplication : Application() {
 
     /** What another app (Spotify) is playing, when the listener has let the app see it. */
     val external: ExternalPlayback by lazy { ExternalPlayback(this, appScope) }
+
+    /** 소리도감+'s web files: imported by the listener, or bundled in a local build. */
+    val sori: SoriBundle by lazy { SoriBundle(applicationContext) }
 
     /** The EQ every playback path applies; null means play untouched. */
     val activeCorrection: StateFlow<EqProfile?> get() = eq.profile

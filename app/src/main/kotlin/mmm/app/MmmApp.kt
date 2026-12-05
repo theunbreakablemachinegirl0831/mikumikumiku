@@ -43,6 +43,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueueMusic
@@ -121,6 +122,8 @@ import mmm.app.ui.progress.ProgressScreen
 import mmm.app.ui.settings.SettingsScreen
 import mmm.app.ui.spotify.SpotifyScreen
 import mmm.app.ui.spotify.appName
+import mmm.app.ui.sori.SoriLayer
+import mmm.app.ui.sori.SoriScreen
 import mmm.app.ui.components.glass.Backdrop
 import mmm.app.ui.components.glass.GlassIconButton
 import mmm.app.ui.components.glass.GlassLevel
@@ -146,6 +149,7 @@ private object Routes {
     const val PLAYER = "player"
     const val EQ = "eq"
     const val SPOTIFY = "spotify"
+    const val SORI = "sori"
     const val SETTINGS = "settings"
 
     const val TRAINING = "training/{family}"
@@ -170,12 +174,16 @@ private object Routes {
 
 private class Tab(val route: String, val label: String, val icon: ImageVector)
 
-/** The bottom panel's icons, in the reference's order of use: choose, play, shape, stream, set up. */
+/**
+ * The bottom panel's icons, in the reference's order of use: choose, play, shape, stream, look up
+ * (소리도감+), set up.
+ */
 private val TABS = listOf(
     Tab(Routes.HUB, "검사 · 훈련", Icons.Rounded.GridView),
     Tab(Routes.PLAYER, "플레이어", Icons.Rounded.QueueMusic),
     Tab(Routes.EQ, "재생 EQ", Icons.Rounded.GraphicEq),
     Tab(Routes.SPOTIFY, "Spotify", Icons.Rounded.Sensors),
+    Tab(Routes.SORI, "소리도감+", Icons.Rounded.AutoStories),
     Tab(Routes.SETTINGS, "설정", Icons.Rounded.Settings),
 )
 private val TAB_ROUTES = TABS.map { it.route }.toSet()
@@ -338,6 +346,11 @@ fun MmmApp(app: MmmApplication) {
     // panel itself is drawn beside this, not inside it, or it would be looking at itself.
     val backdrop = rememberGlassBackdrop(settings.backdropBlur)
 
+    // 소리도감+ is started on its first visit and kept from then on, whichever tab is in front.
+    val soriInfo by app.sori.info.collectAsStateWithLifecycle()
+    var soriStarted by remember { mutableStateOf(false) }
+    LaunchedEffect(route, soriInfo) { if (route == Routes.SORI && soriInfo != null) soriStarted = true }
+
     CompositionLocalProvider(LocalGlassBackdrop provides backdrop, LocalBackdropTint provides tint) {
         Box(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().glassBackdropSource(backdrop)) {
@@ -390,6 +403,16 @@ fun MmmApp(app: MmmApplication) {
 
                     }
                 }
+            }
+
+            // The 소리도감+ page: over the screens, under the panel, and stopping at the panel's top.
+            if (soriStarted) {
+                SoriLayer(
+                    app = app,
+                    shown = route == Routes.SORI && !open,
+                    bottomInset = with(density) { panelHeight.toDp() } + 4.dp,
+                    onExit = { nav.popBackStack() },
+                )
             }
 
             // Chrome: above the backdrop source, inside the same insets.
@@ -594,6 +617,7 @@ private fun AppNavHost(app: MmmApplication, nav: NavHostController, onTab: (Stri
             )
         }
         composable(Routes.SPOTIFY) { SpotifyScreen(app, onOpenEq = { onTab(Routes.EQ) }) }
+        composable(Routes.SORI) { SoriScreen(app) }
         composable(Routes.SETTINGS) { SettingsScreen(app, onOpenEarphones = { nav.navigate(Routes.EARPHONES) }) }
 
         composable(

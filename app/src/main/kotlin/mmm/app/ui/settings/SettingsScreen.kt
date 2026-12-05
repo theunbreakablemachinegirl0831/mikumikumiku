@@ -56,6 +56,8 @@ import mmm.app.ui.theme.GlassTheme
 import mmm.app.ui.theme.ThemeMode
 import mmm.app.ui.visual.VisualizerSheet
 import mmm.app.ui.settings.BackgroundSheet
+import mmm.app.ui.sori.label
+import mmm.app.ui.sori.rememberSoriImport
 import mmm.app.ui.components.glass.GlassTopBar
 import mmm.app.ui.components.glass.SectionHeader
 import mmm.app.ui.components.glass.SettingRow
@@ -76,6 +78,8 @@ fun SettingsScreen(app: MmmApplication, onOpenEarphones: () -> Unit) {
     val context = LocalContext.current
     var visualizerSheet by rememberSaveable { mutableStateOf(false) }
     var backgroundSheet by rememberSaveable { mutableStateOf(false) }
+    val sori by app.sori.info.collectAsStateWithLifecycle()
+    val importSori = rememberSoriImport(app)
 
     val askRecord = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         // The EQ works without it; only the spectrum of the other app needs it.
@@ -230,6 +234,21 @@ fun SettingsScreen(app: MmmApplication, onOpenEarphones: () -> Unit) {
                         context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }
                 },
+            )
+        }
+
+        SectionHeader("소리도감+")
+        GroupCard {
+            SettingRow(
+                title = if (sori == null) "웹 파일 넣기" else "새 버전으로 바꾸기",
+                subtitle = sori.let { info ->
+                    when {
+                        info == null -> "받은 소리도감+ ZIP을 고르면 소리도감+ 탭이 열린다."
+                        info.imported -> "지금 ${info.label()}. 새 ZIP을 고르면 웹 파일만 바뀌고 기록은 그대로다."
+                        else -> "지금 이 빌드에 들어 있는 ${info.label()}. 새 ZIP을 고르면 그쪽을 쓴다."
+                    }
+                },
+                onClick = importSori,
             )
         }
 

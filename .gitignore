@@ -7,3 +7,6 @@ local.properties
 captures/
 .cxx/
 local-data/
+
+# 소리도감+ web files for a local build only: someone else's work, not kept in this repo.
+app/src/main/assets/www/
