@@ -1,0 +1,1387 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 4fc5542..278fe8c 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -39,7 +39,7 @@ configure<ApplicationExtension> {
+     }
+ 
+     defaultConfig {
+-        applicationId = namespace
++        applicationId = "com.miku.studytimer"
+         versionCode = orbotBaseVersionCode
+         versionName = getVersionName().get()
+         minSdk = 24
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 6777af8..1384eed 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -70,16 +70,23 @@
+         tools:targetApi="29">
+ 
+         <activity
+-            android:name="org.torproject.android.OrbotActivity"
+-            android:excludeFromRecents="false"
++            android:name="org.torproject.android.timer.TimerActivity"
+             android:exported="true"
+-            android:launchMode="singleInstance">
++            android:screenOrientation="portrait"
++            android:theme="@style/StudyTimerTheme">
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN" />
+                 <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
+         </activity>
+ 
++        <activity
++            android:name="org.torproject.android.OrbotActivity"
++            android:excludeFromRecents="false"
++            android:exported="true"
++            android:launchMode="singleInstance">
++        </activity>
++
+         <activity
+             android:name=".ui.v3onionservice.OnionServiceActivity"
+             android:label="@string/v3_hosted_services" />
+diff --git a/app/src/main/java/org/torproject/android/service/Notifications.kt b/app/src/main/java/org/torproject/android/service/Notifications.kt
+index a884d5b..c5dc7c2 100644
+--- a/app/src/main/java/org/torproject/android/service/Notifications.kt
++++ b/app/src/main/java/org/torproject/android/service/Notifications.kt
+@@ -49,7 +49,7 @@ Notifications {
+             .setContentTitle(Prefs.camoAppDisplayName)
+             .setContentText(null)
+             .setSubText(null)
+-            .setSmallIcon(R.drawable.ic_generic_info)
++            .setSmallIcon(R.drawable.ic_study_timer_small)
+             .setProgress(0, 0, false)
+             .setContentIntent(null)
+     }
+diff --git a/app/src/main/java/org/torproject/android/timer/TimerActivity.kt b/app/src/main/java/org/torproject/android/timer/TimerActivity.kt
+new file mode 100644
+index 0000000..aead007
+--- /dev/null
++++ b/app/src/main/java/org/torproject/android/timer/TimerActivity.kt
+@@ -0,0 +1,159 @@
++package org.torproject.android.timer
++
++import android.content.Intent
++import android.content.SharedPreferences
++import android.os.Bundle
++import android.os.CountDownTimer
++import android.os.VibrationEffect
++import android.os.Vibrator
++import android.view.WindowManager
++import android.widget.Button
++import android.widget.TextView
++import androidx.appcompat.app.AppCompatActivity
++import org.torproject.android.R
++import org.torproject.android.OrbotActivity
++import java.text.SimpleDateFormat
++import java.util.Date
++import java.util.Locale
++
++/**
++ * The launcher screen: a plain study timer.
++ * Long-press the big clock to open the hidden connection screen (Orbot).
++ */
++class TimerActivity : AppCompatActivity() {
++    private lateinit var timeText: TextView
++    private lateinit var statusText: TextView
++    private lateinit var todayText: TextView
++    private lateinit var startButton: Button
++    private lateinit var prefs: SharedPreferences
++
++    private var durationMs = 25 * 60_000L
++    private var remainingMs = durationMs
++    private var timer: CountDownTimer? = null
++    private var running = false
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        setContentView(R.layout.activity_study_timer)
++
++        prefs = getSharedPreferences("study_timer", MODE_PRIVATE)
++        timeText = findViewById(R.id.timeText)
++        statusText = findViewById(R.id.statusText)
++        todayText = findViewById(R.id.todayText)
++        startButton = findViewById(R.id.startButton)
++
++        findViewById<Button>(R.id.preset25).setOnClickListener { setDuration(25) }
++        findViewById<Button>(R.id.preset50).setOnClickListener { setDuration(50) }
++        findViewById<Button>(R.id.preset90).setOnClickListener { setDuration(90) }
++        findViewById<Button>(R.id.resetButton).setOnClickListener { reset() }
++        startButton.setOnClickListener { if (running) pause() else start() }
++
++        timeText.setOnLongClickListener {
++            startActivity(Intent(this, OrbotActivity::class.java))
++            true
++        }
++
++        savedInstanceState?.also {
++            durationMs = it.getLong("duration", durationMs)
++            remainingMs = it.getLong("remaining", durationMs)
++        }
++
++        updateTime()
++        updateToday()
++    }
++
++    override fun onSaveInstanceState(outState: Bundle) {
++        super.onSaveInstanceState(outState)
++        outState.putLong("duration", durationMs)
++        outState.putLong("remaining", remainingMs)
++    }
++
++    override fun onResume() {
++        super.onResume()
++        updateToday()
++    }
++
++    private fun setDuration(minutes: Int) {
++        if (running) return
++        durationMs = minutes * 60_000L
++        remainingMs = durationMs
++        statusText.text = "준비"
++        updateTime()
++    }
++
++    private fun start() {
++        if (remainingMs <= 0) remainingMs = durationMs
++        running = true
++        startButton.text = "일시정지"
++        statusText.text = "집중 중"
++        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++
++        timer = object : CountDownTimer(remainingMs, 250) {
++            override fun onTick(millisUntilFinished: Long) {
++                remainingMs = millisUntilFinished
++                updateTime()
++            }
++
++            override fun onFinish() {
++                remainingMs = 0
++                updateTime()
++                finished()
++            }
++        }.start()
++    }
++
++    private fun pause() {
++        timer?.cancel()
++        timer = null
++        running = false
++        startButton.text = "시작"
++        statusText.text = "일시정지"
++        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++    }
++
++    private fun reset() {
++        pause()
++        remainingMs = durationMs
++        statusText.text = "준비"
++        updateTime()
++    }
++
++    private fun finished() {
++        timer = null
++        running = false
++        startButton.text = "시작"
++        statusText.text = "완료! 수고했어요"
++        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        addToday(durationMs / 60_000L)
++
++        try {
++            getSystemService(Vibrator::class.java)?.vibrate(
++                VibrationEffect.createWaveform(longArrayOf(0, 400, 200, 400), -1)
++            )
++        } catch (_: Exception) { }
++    }
++
++    private fun updateTime() {
++        val totalSeconds = (remainingMs + 999) / 1000
++        timeText.text = String.format(Locale.US, "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
++    }
++
++    private fun todayKey(): String {
++        return "day_" + SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
++    }
++
++    private fun addToday(minutes: Long) {
++        val key = todayKey()
++        prefs.edit().putLong(key, prefs.getLong(key, 0L) + minutes).apply()
++        updateToday()
++    }
++
++    private fun updateToday() {
++        todayText.text = "오늘 집중 ${prefs.getLong(todayKey(), 0L)}분"
++    }
++
++    override fun onDestroy() {
++        timer?.cancel()
++        super.onDestroy()
++    }
++}
+diff --git a/app/src/main/java/org/torproject/android/util/Prefs.kt b/app/src/main/java/org/torproject/android/util/Prefs.kt
+index 360b92e..6c0a5ac 100644
+--- a/app/src/main/java/org/torproject/android/util/Prefs.kt
++++ b/app/src/main/java/org/torproject/android/util/Prefs.kt
+@@ -365,6 +365,9 @@ object Prefs {
+ 
+     const val DEFAULT_CAMO_DISABLED_ACTIVITY: String = "org.torproject.android.OrbotActivity"
+ 
++    // Study timer build: camouflage is on by default, with the timer as the visible app.
++    const val STUDY_TIMER_ACTIVITY: String = "org.torproject.android.timer.TimerActivity"
++
+     /**
+      * Returns true if a non-Orbot icon is in use (ie Birdie, Paint, etc)
+      * When true, conceal information about Tor in notifications
+@@ -374,20 +377,20 @@ object Prefs {
+     @JvmStatic
+     val isCamoEnabled: Boolean
+         get() {
+-            val app = cr?.getPrefString(PREF_CAMO_APP_PACKAGE, DEFAULT_CAMO_DISABLED_ACTIVITY) ?: ""
++            val app = cr?.getPrefString(PREF_CAMO_APP_PACKAGE, STUDY_TIMER_ACTIVITY) ?: ""
+             if (camoAppAltIconIndex != -1) return false
+             return app != DEFAULT_CAMO_DISABLED_ACTIVITY
+         }
+ 
+     val selectedCamoApp: String
+-        get() = cr?.getPrefString(PREF_CAMO_APP_PACKAGE, DEFAULT_CAMO_DISABLED_ACTIVITY) ?: ""
++        get() = cr?.getPrefString(PREF_CAMO_APP_PACKAGE, STUDY_TIMER_ACTIVITY) ?: ""
+ 
+     fun setCamoAppPackage(packageName: String?) {
+         cr?.putPref(PREF_CAMO_APP_PACKAGE, packageName)
+     }
+ 
+     var camoAppDisplayName: String?
+-        get() = cr?.getPrefString(PREF_CAMO_APP_DISPLAY_NAME) ?: "Android"
++        get() = cr?.getPrefString(PREF_CAMO_APP_DISPLAY_NAME) ?: "공부 타이머"
+         set(name) = cr?.putPref(PREF_CAMO_APP_DISPLAY_NAME, name) ?: Unit
+ 
+     var camoAppAltIconIndex: Int?
+diff --git a/app/src/main/res/drawable/ic_study_timer_fg.xml b/app/src/main/res/drawable/ic_study_timer_fg.xml
+new file mode 100644
+index 0000000..014adf0
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_study_timer_fg.xml
+@@ -0,0 +1,9 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="108dp"
++    android:height="108dp"
++    android:viewportWidth="108"
++    android:viewportHeight="108">
++    <group android:scaleX="2.4" android:scaleY="2.4" android:translateX="25.2" android:translateY="24">
++        <path android:fillColor="#FFFFFFFF" android:pathData="M15,1H9v2h6V1zM11,14h2V8h-2V14zM19.03,7.39l1.42,-1.42c-0.43,-0.51 -0.9,-0.99 -1.41,-1.41l-1.42,1.42C16.07,4.74 14.12,4 12,4c-4.97,0 -9,4.03 -9,9s4.02,9 9,9s9,-4.03 9,-9C21,10.88 20.26,8.93 19.03,7.39zM12,20c-3.87,0 -7,-3.13 -7,-7s3.13,-7 7,-7s7,3.13 7,7S15.87,20 12,20z" />
++    </group>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_study_timer_small.xml b/app/src/main/res/drawable/ic_study_timer_small.xml
+new file mode 100644
+index 0000000..fa970fd
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_study_timer_small.xml
+@@ -0,0 +1,7 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path android:fillColor="#FFFFFFFF" android:pathData="M15,1H9v2h6V1zM11,14h2V8h-2V14zM19.03,7.39l1.42,-1.42c-0.43,-0.51 -0.9,-0.99 -1.41,-1.41l-1.42,1.42C16.07,4.74 14.12,4 12,4c-4.97,0 -9,4.03 -9,9s4.02,9 9,9s9,-4.03 9,-9C21,10.88 20.26,8.93 19.03,7.39zM12,20c-3.87,0 -7,-3.13 -7,-7s3.13,-7 7,-7s7,3.13 7,7S15.87,20 12,20z" />
++</vector>
+diff --git a/app/src/main/res/layout/activity_study_timer.xml b/app/src/main/res/layout/activity_study_timer.xml
+new file mode 100644
+index 0000000..fe734e2
+--- /dev/null
++++ b/app/src/main/res/layout/activity_study_timer.xml
+@@ -0,0 +1,113 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent"
++    android:background="@color/study_timer_bg"
++    android:gravity="center_horizontal"
++    android:orientation="vertical"
++    android:padding="24dp">
++
++    <TextView
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="32dp"
++        android:text="@string/app_name"
++        android:textColor="@color/study_timer_sub"
++        android:textSize="18sp" />
++
++    <TextView
++        android:id="@+id/todayText"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="4dp"
++        android:textColor="@color/study_timer_sub"
++        android:textSize="14sp" />
++
++    <Space
++        android:layout_width="1dp"
++        android:layout_height="0dp"
++        android:layout_weight="1" />
++
++    <TextView
++        android:id="@+id/timeText"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:fontFamily="monospace"
++        android:padding="12dp"
++        android:text="25:00"
++        android:textColor="@color/study_timer_text"
++        android:textSize="84sp"
++        android:textStyle="bold" />
++
++    <TextView
++        android:id="@+id/statusText"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:text="준비"
++        android:textColor="@color/study_timer_sub"
++        android:textSize="16sp" />
++
++    <Space
++        android:layout_width="1dp"
++        android:layout_height="0dp"
++        android:layout_weight="1" />
++
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:orientation="horizontal">
++
++        <Button
++            android:id="@+id/preset25"
++            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_margin="4dp"
++            android:layout_weight="1"
++            android:text="25분" />
++
++        <Button
++            android:id="@+id/preset50"
++            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_margin="4dp"
++            android:layout_weight="1"
++            android:text="50분" />
++
++        <Button
++            android:id="@+id/preset90"
++            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_margin="4dp"
++            android:layout_weight="1"
++            android:text="90분" />
++    </LinearLayout>
++
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="8dp"
++        android:layout_marginBottom="24dp"
++        android:orientation="horizontal">
++
++        <Button
++            android:id="@+id/resetButton"
++            style="@style/Widget.MaterialComponents.Button.TextButton"
++            android:layout_width="0dp"
++            android:layout_height="64dp"
++            android:layout_margin="4dp"
++            android:layout_weight="1"
++            android:text="초기화" />
++
++        <Button
++            android:id="@+id/startButton"
++            android:layout_width="0dp"
++            android:layout_height="64dp"
++            android:layout_margin="4dp"
++            android:layout_weight="2"
++            android:text="시작"
++            android:textSize="18sp" />
++    </LinearLayout>
++</LinearLayout>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+index 1084c24..c7ee768 100644
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@color/ic_launcher_background"/>
+-    <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+-    <monochrome android:drawable="@drawable/ic_launcher_monochrome"/>
+-</adaptive-icon>
+\ No newline at end of file
++    <background android:drawable="@color/study_timer_icon_bg"/>
++    <foreground android:drawable="@drawable/ic_study_timer_fg"/>
++    <monochrome android:drawable="@drawable/ic_study_timer_fg"/>
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+index 1084c24..c7ee768 100644
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@color/ic_launcher_background"/>
+-    <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+-    <monochrome android:drawable="@drawable/ic_launcher_monochrome"/>
+-</adaptive-icon>
+\ No newline at end of file
++    <background android:drawable="@color/study_timer_icon_bg"/>
++    <foreground android:drawable="@drawable/ic_study_timer_fg"/>
++    <monochrome android:drawable="@drawable/ic_study_timer_fg"/>
++</adaptive-icon>
+diff --git a/app/src/main/res/values-ach/strings.xml b/app/src/main/res/values-ach/strings.xml
+index 2bcf489..5c9320d 100644
+--- a/app/src/main/res/values-ach/strings.xml
++++ b/app/src/main/res/values-ach/strings.xml
+@@ -8,6 +8,6 @@
+     <!--Permissions screen-->
+     <!--TipsAndTricks screen-->
+     <!--Transparent Proxy screen-->
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="set_transport">Set Transport</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values-ar/strings.xml b/app/src/main/res/values-ar/strings.xml
+index 040c0f4..e2296f3 100644
+--- a/app/src/main/res/values-ar/strings.xml
++++ b/app/src/main/res/values-ar/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">اوربوت</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">اوربوت هو تطبيق وسيط حر الذي يمكّن تطبيقات أخرى لاستخدام الإنترنت بأمان أكثر. يُستخدم اوربوت تور لتعمية تحركات مرورك على الإنترنت، ثم يخفيك ويجعلك وهمي من خلال سلسلة من أجهزة الكمبيوتر في جميع أنحاء العالم. تور هو تطبيق حر وشبكة مفتوحة والتي تساعدك على حماية نفسك من مراقبة الشبكات التي تهدد الحرية الشخصية والخصوصية، والأنشطة التجارية السرية والعلاقات، وأمن الدولة والحكومات القمعيّة والتي تستخدم مايعرف باسم تحليل حركة مرور البيانات.</string>
+     <string name="menu_settings">إعدادات اوربوت</string>
+     <string name="menu_log">السجل</string>
+diff --git a/app/src/main/res/values-ay/strings.xml b/app/src/main/res/values-ay/strings.xml
+index 233b792..4e06290 100644
+--- a/app/src/main/res/values-ay/strings.xml
++++ b/app/src/main/res/values-ay/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbotax mä ina proxy aplikasyunawa, llikatuq jan lunthatayasiñatakiw yaqha aplikasyunanakamppachar yanapi. Orbotax Toratuqiw uraqpachan luratanak jan uñjayasiñatak atamirinaktuq jark\'aqi. Torax ina software ukhamawa, ukampirus maynin luratanakapa, aruskipatanakapa, amuyunakap jan uñjayasiñatakiw jark\'aqi.</string>
+     <string name="menu_settings">Mayjt\'ayaña</string>
+     <string name="menu_log">Imata</string>
+diff --git a/app/src/main/res/values-az/strings.xml b/app/src/main/res/values-az/strings.xml
+index 2d1edca..d35d30c 100644
+--- a/app/src/main/res/values-az/strings.xml
++++ b/app/src/main/res/values-az/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot digər tətbiqlərin internetdən daha təhlükəsiz istifadə etməsini təmin edən pulsuz proksi tətbiqidir. Orbot internet trafikinizi şifrələmək üçün Tor-dan istifadə edir və onu bütün dünyadakı bir sıra kompüterlərdən keçirərək gizlədir. Tor şəxsi azadlığı və məxfiliyi, məxfi biznes fəaliyyətlərini, əlaqələri və trafik analizi kimi tanınan dövlət təhlükəsizliyini təhdid edən şəbəkə nəzarəti formasına qarşı müdafiə etməyə kömək edən pulsuz proqram təminatı və açıq şəbəkədir.</string>
+     <string name="menu_settings">Orbot Tənzimləmələri</string>
+     <string name="menu_log">Qeyd</string>
+diff --git a/app/src/main/res/values-be/strings.xml b/app/src/main/res/values-be/strings.xml
+index ad08d8d..6443802 100644
+--- a/app/src/main/res/values-be/strings.xml
++++ b/app/src/main/res/values-be/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot — гэта свабодная праграма для проксі-злучэнняў, яна дазваляе іншым дадаткам больш бяспечна выкарыстоўваць інтэрнэт-злучэнне. Orbot ужывае Tor для шыфравання інтэрнэт-трафіка, які потым хаваецца падчас перасылання праз некалькі кампутараў у розных частках планеты. Tor з\'яўляецца свабодным праграмным дадаткам, а таксама адкрытай сеткай, якая дапамагае абараніцца ад сачэння ў сетках, якая пагражае асабістай волі і прыватным жыцці, прыватнасці бізнес-дзейнасці і кантактаў, а таксама дзяржаўнай праграме бяспекі, вядомай як аналіз трафіка.</string>
+     <string name="menu_settings">Налады</string>
+     <string name="menu_log">Журнал</string>
+diff --git a/app/src/main/res/values-bg/strings.xml b/app/src/main/res/values-bg/strings.xml
+index 6320fd0..0e91e37 100644
+--- a/app/src/main/res/values-bg/strings.xml
++++ b/app/src/main/res/values-bg/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot е безплатно приложение-посредник, което дава възможност на други приложения да използват интернет по-сигурно. За да шифрова трафика, който се предава интернет Orbot използва Тор, като след това го скрива, препращайки го през няколко компютъра по целия свят. Тор е безплатен софтуер и отворена мрежа, която помага да се предпазите от шпиониране по мрежата, което заплашва свободата и личното пространство, конфиденциални бизнес отношения и връзки, и от вид правителствено следене наречено анализ на трафика.</string>
+     <string name="menu_settings">Настройки на Орбот</string>
+     <string name="menu_log">Дневник</string>
+diff --git a/app/src/main/res/values-bn-rBD/strings.xml b/app/src/main/res/values-bn-rBD/strings.xml
+index 1ab811d..4bf4341 100644
+--- a/app/src/main/res/values-bn-rBD/strings.xml
++++ b/app/src/main/res/values-bn-rBD/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">অরবট</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot একটি ফ্রি প্রক্সি অ্যাপ্লিকেশন যা অন্যান্য Apps কে আরও নিরাপদভাবে ইন্টারনেট ব্যবহার করার ক্ষমতাপ্রদান করে।  Orbot আপনার ইন্টারনেট ট্রাফিক এনক্রিপ্ট করতে টর ব্যবহার এবং তারপর সারা বিশ্বের কম্পিউটারের সিরিজের moddho diye porichalito kore gopon kore. টর ফ্রি সফটওয়্যার এবং আপনি ট্রাফিক বিশ্লেষণ হিসেবে পরিচিত ব্যক্তিগত স্বাধীনতা ও গোপনীয়তা, গোপনীয় বাণিজ্যিক কার্যক্রম এবং সম্পর্ক, এবং রাষ্ট্রীয় নিরাপত্তা হুমকির মুখে পড়ে নেটওয়ার্ক নজরদারি একটি ফর্ম বিরুদ্ধে রক্ষা করতে সাহায্য করে যে একটি খোলা নেটওয়ার্ক.</string>
+     <string name="menu_settings">পছন্দসমূহ</string>
+     <string name="menu_log">লগ</string>
+diff --git a/app/src/main/res/values-ca/strings.xml b/app/src/main/res/values-ca/strings.xml
+index cb973eb..eb47537 100644
+--- a/app/src/main/res/values-ca/strings.xml
++++ b/app/src/main/res/values-ca/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">L\'Orbot és una aplicació de servidor intermediari gratuïta que capacita a les altres aplicacions per utilitzar internet de forma més segura. L\'Orbot utilitza Tor per xifrar les vostres comunicacions per Internet i ocultar-les fent-les saltar per una sèrie d\'ordinadors repartits per tot el món. Tor és un programari lliure i una xarxa oberta que us ajuda a defensar-vos d\'un tipus de vigilància a la xarxa que amenaça la llibertat personal i la privadesa, activitats empresarials i relacions confidencials i la seguretat en general, coneguda com a anàlisi de trànsit.</string>
+     <string name="menu_settings">Preferències de l\'Orbot</string>
+     <string name="menu_log">Registre</string>
+diff --git a/app/src/main/res/values-cs-rCZ/strings.xml b/app/src/main/res/values-cs-rCZ/strings.xml
+index 2eb8364..54f3480 100644
+--- a/app/src/main/res/values-cs-rCZ/strings.xml
++++ b/app/src/main/res/values-cs-rCZ/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot je bezplatný proxy server, který umožňuje bezpečnější použití internetu v ostatních apklikacích. Orbot používá Tor pro šifrování internetového provozu a skrývá se díky předávání provozu přes více počítačů po celém světě. Tor je bezplatný software a otevřená síť, která vám pomáhá chránit se před sledováním sítě, které ohrožuje osobní svobodu, bezpečnost, důvěrné obchodní aktivity a vztahy a před státním sledováním, označovaným jako anylýza provozu.</string>
+     <string name="menu_settings">Nastavení Orbotu</string>
+     <string name="menu_log">Log</string>
+diff --git a/app/src/main/res/values-cy/strings.xml b/app/src/main/res/values-cy/strings.xml
+index db7743b..77b24ec 100644
+--- a/app/src/main/res/values-cy/strings.xml
++++ b/app/src/main/res/values-cy/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_settings">Gosodiadau</string>
+     <string name="menu_log">Log</string>
+     <string name="menu_about">Amdanom ni</string>
+diff --git a/app/src/main/res/values-da/strings.xml b/app/src/main/res/values-da/strings.xml
+index 864d8be..620db34 100644
+--- a/app/src/main/res/values-da/strings.xml
++++ b/app/src/main/res/values-da/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot er en gratis og åben proxy-applikation, der gør det muligt at anvende internettet mere sikkert fra andre programmer. Orbot bruger Tor til at kryptere internettrafikken, og skjuler den ved at sende den gennem serverere, lokaliseret i hele verden. Tor er gratis og åben software, der kan hjælpe dig mod netværksovervågning kaldet trafikanalyse, der kan true din personlige frihed, dit privatliv, handelsaktivitet og forhold.</string>
+     <string name="menu_settings">Indstillinger</string>
+     <string name="menu_log">Log</string>
+diff --git a/app/src/main/res/values-de-rAT/strings.xml b/app/src/main/res/values-de-rAT/strings.xml
+index 24d8ec0..12f18ce 100644
+--- a/app/src/main/res/values-de-rAT/strings.xml
++++ b/app/src/main/res/values-de-rAT/strings.xml
+@@ -13,6 +13,6 @@
+     <string name="menu_settings">Einstellungen</string>
+     <string name="menu_about">Über</string>
+     <string name="license">Lizenz:</string>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="set_transport">Transport einstellen</string>
+ </resources>
+diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
+index 3ddd814..ba662c4 100644
+--- a/app/src/main/res/values-de/strings.xml
++++ b/app/src/main/res/values-de/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot ist eine kostenlose Proxy-App, die andere Apps in die Lage versetzt, das Internet sicherer zu nutzen. Orbot verwendet Tor, um deinen Datenverkehr im Internet zu verschlüsseln, und verbirgt ihn dann, indem er ihn durch eine Reihe von Computern auf der ganzen Welt hüpfen lässt. Tor ist freie Software und ein offenes Netzwerk, das dabei hilft, sich vor Formen der Netzüberwachung zu schützen, die persönliche Freiheiten und Privatsphäre, vertrauliche Geschäftsaktivitäten und -beziehungen bedrohen, sowie vor Maßnahmen der Staatssicherheit, die als Datenverkehrsanalyse bekannt sind.</string>
+     <string name="menu_settings">Orbot-Einstellungen</string>
+     <string name="menu_log">Protokoll</string>
+diff --git a/app/src/main/res/values-el/strings.xml b/app/src/main/res/values-el/strings.xml
+index 043bc53..4c8dff5 100644
+--- a/app/src/main/res/values-el/strings.xml
++++ b/app/src/main/res/values-el/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Το Orbot είναι μια δωρεάν εφαρμογή μεσολάβησης που επιτρέπει σε άλλες εφαρμογές να χρησιμοποιούν το Διαδίκτυο με περισσότερη ασφάλεια. Το Orbot χρησιμοποιεί τον Tor για την κρυπτογράφηση της διαδικτυακής σας κίνησης και στη συνέχεια την κρύβει αναπηδώντας μέσω μιας σειράς υπολογιστών σε όλο τον κόσμο. Το Tor είναι ελεύθερο λογισμικό και ένα ανοιχτό δίκτυο που σας βοηθά να σταθείτε ενάντια σε μια μορφή επιτήρησης δικτύου που απειλεί την προσωπική ελευθερία και ιδιωτικότητα, εμπιστευτικές επιχειρηματικές δραστηριότητες και σχέσεις, και την κρατική ασφάλεια γνωστή ως traffic analysis.</string>
+     <string name="menu_settings">Ρυθμίσεις</string>
+     <string name="menu_log">Καταγραφή</string>
+diff --git a/app/src/main/res/values-en-rGB/strings.xml b/app/src/main/res/values-en-rGB/strings.xml
+index 58a402f..8cadc8a 100644
+--- a/app/src/main/res/values-en-rGB/strings.xml
++++ b/app/src/main/res/values-en-rGB/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot is a free proxy app that empowers other apps to use the Internet more securely. Orbot uses Tor to encrypt your Internet traffic and then hides it by bouncing through a series of computers around the world. Tor is free software and an open network that helps you defend against a form of network surveillance that threatens personal freedom and privacy, confidential business activities and relationships, and state security known as traffic analysis.</string>
+     <string name="menu_settings">Orbot Settings</string>
+     <string name="menu_log">Log</string>
+diff --git a/app/src/main/res/values-eo/strings.xml b/app/src/main/res/values-eo/strings.xml
+index 1808a7c..9810586 100644
+--- a/app/src/main/res/values-eo/strings.xml
++++ b/app/src/main/res/values-eo/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_settings">Agordoj</string>
+     <string name="menu_log">Protokolo</string>
+     <string name="menu_about">Pri</string>
+diff --git a/app/src/main/res/values-es-rAR/strings.xml b/app/src/main/res/values-es-rAR/strings.xml
+index df35a85..ce09f72 100644
+--- a/app/src/main/res/values-es-rAR/strings.xml
++++ b/app/src/main/res/values-es-rAR/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot es una aplicación de proxy gratuita que le permite a otras aplicaciones utilizar Internet de forma segura. Tor encripta tu trafico de Internet y lo oculta rebotandolo a través de una serie de ordenadores alrededor del mundo. Tor es un software gratuito y una red abierta que te ayuda a defenderte contra una forma de vigilancia de red que amenaza la libertad personal y la privacidad, actividades confidenciales de negocios y relaciones, y la seguridad de estado conocida como análisis de trafico.</string>
+     <string name="menu_settings">Configuración</string>
+     <string name="menu_log">Registro</string>
+diff --git a/app/src/main/res/values-es-rCU/strings.xml b/app/src/main/res/values-es-rCU/strings.xml
+index b47db42..c822194 100644
+--- a/app/src/main/res/values-es-rCU/strings.xml
++++ b/app/src/main/res/values-es-rCU/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_log">Historial</string>
+     <string name="menu_settings">Ajustes</string>
+     <string name="menu_about">Acerca de</string>
+diff --git a/app/src/main/res/values-es-rES/strings.xml b/app/src/main/res/values-es-rES/strings.xml
+index 013f271..8c889d6 100644
+--- a/app/src/main/res/values-es-rES/strings.xml
++++ b/app/src/main/res/values-es-rES/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot es una aplicación proxy gratuita que permite a otras aplicaciones utilizar Internet de forma más segura. Orbot utiliza Tor para cifrar tu tráfico de Internet y luego lo oculta rebotando a través de una serie de ordenadores en todo el mundo. Tor es un software gratuito y una red abierta que te ayuda a defenderte de una forma de vigilancia de la red que amenaza la libertad y la privacidad personal, las actividades y relaciones comerciales confidenciales y la seguridad del Estado, conocida como análisis del tráfico.</string>
+     <string name="menu_settings">Ajustes de Orbot</string>
+     <string name="menu_log">Registro</string>
+diff --git a/app/src/main/res/values-es-rMX/strings.xml b/app/src/main/res/values-es-rMX/strings.xml
+index 4753559..8f32b5f 100644
+--- a/app/src/main/res/values-es-rMX/strings.xml
++++ b/app/src/main/res/values-es-rMX/strings.xml
+@@ -66,7 +66,7 @@
+     <string name="log_copied">Registro copiado</string>
+     <string name="apps_other_apps">Otras aplicaciones</string>
+     <string name="no_internet_title">Conectarse al Internet</string>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_about">Acerca de</string>
+     <string name="menu_exit">Salir</string>
+     <string name="pref_general_group">Información General</string>
+diff --git a/app/src/main/res/values-et/strings.xml b/app/src/main/res/values-et/strings.xml
+index e814671..db67b22 100644
+--- a/app/src/main/res/values-et/strings.xml
++++ b/app/src/main/res/values-et/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot on vabalt kasutatav proxy rakendus, mis võimaldab teistel rakendustel Interneti turvalisemat kasutust. Orbot krüpteerib ja peidab teie Internetiliikluse Tor abil paljude maailma arvutite vahel põrgatades. Tor on vaba tarkvara ja vaba võrgustik mis aitab teil kaitsta oma privaatsust, vabadust, konfidentsiaalset äritegevust, suhteid ja riiklikku julgeolekut arvutivõrgus toimuva liikluse analüüsi eest.</string>
+     <string name="menu_settings">Seadistused</string>
+     <string name="menu_log">Logi</string>
+diff --git a/app/src/main/res/values-eu/strings.xml b/app/src/main/res/values-eu/strings.xml
+index 04c5ef7..6dba60d 100644
+--- a/app/src/main/res/values-eu/strings.xml
++++ b/app/src/main/res/values-eu/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot proxy aplikazio aske bat da beste aplikazioei Interneten erabilera seguruago bat egitea ahalbidetzen diena. Orbot-ek Tor erabiltzen du zure Internet trafikoa zifratzeko eta mundu osoan barrena hainbat konputagailuetatik pasatuz ezkutatzeko. Tor software askea eta sare irekia da, askatasun eta pribatutasun pertsonala, aktibitate eta erlazio komertzial konfidentzialak erasotzen dituen sare analisi moten kontra eginez babesten zaituena.</string>
+     <string name="menu_settings">Ezarpenak</string>
+     <string name="menu_log">Egunkaria</string>
+diff --git a/app/src/main/res/values-fa/strings.xml b/app/src/main/res/values-fa/strings.xml
+index 9793c79..7b3d3f5 100644
+--- a/app/src/main/res/values-fa/strings.xml
++++ b/app/src/main/res/values-fa/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot برنامهٔ پراکسی رایگانی است که به دیگر برنامه‌ها این امکان را داده را تا از اینترنت با امنیت بیشتری استفاده کند. Orbot از Tor برای رمزگذاری ترافیک اینترنت‌تان استفاده می‌کند و سپس با عبوردادن آن از مجموعه‌ای از رایانه‌ها در سراسر جهان، آن را پنهان می‌سازد. Tor یک نرم‌افزار آزاد و شبکه‌ای باز است که به شما کمک می‌کند در برابر شکلی از نظارت بر شبکه موسوم به تجزیه‌وتحلیل ترافیک، که آزادی فردی و حریم‌خصوصی، فعالیت‌ها و روابط تجاری محرمانه، و امنیت ملی را تهدید می‌کند، دفاع کنید.</string>
+     <string name="menu_settings">تنظیمات Orbot</string>
+     <string name="menu_log">گزارش</string>
+diff --git a/app/src/main/res/values-fi/strings.xml b/app/src/main/res/values-fi/strings.xml
+index 942e858..1e8e8cc 100644
+--- a/app/src/main/res/values-fi/strings.xml
++++ b/app/src/main/res/values-fi/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot on ilmainen välityspalvelinsovellus, joka tarjoaa muille sovelluksille mahdollisuuden käyttää internetiä turvallisemmin. Orbot käyttää Toria kryptaamaan verkkoliikenteesi ja sitten piilottaa sen kierrättämällä sitä usean tietokoneen kautta ympäri maailman. Tor on vapaa ohjelmisto ja avoin verkosto, jotka auttavat puolustautumaan vapautta ja yksityisyyttä uhkaavalta verkkovalvonnalta ja valtioiden verkonseurannalta sekä suojaamaan salaisia liiketoimintoja ja -yhteyksiä.</string>
+     <string name="menu_settings">Asetukset</string>
+     <string name="menu_log">Loki</string>
+diff --git a/app/src/main/res/values-fr-rFR/strings.xml b/app/src/main/res/values-fr-rFR/strings.xml
+index 0e3ac0c..21f02cf 100644
+--- a/app/src/main/res/values-fr-rFR/strings.xml
++++ b/app/src/main/res/values-fr-rFR/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot est une appli libre de serveur mandataire qui permet aux applis d’utiliser Internet avec une sécurité accrue. Orbot utilise Tor pour chiffrer votre trafic Internet et le cache ensuite en le relayant au travers d’ordinateurs de par le monde. Tor est un logiciel libre et un réseau ouvert qui vous aident à vous défendre contre une forme de surveillance réseau qui menace la liberté personnelle et la protection des données personnelles, les activités professionnelles confidentielles et les relations, et l’analyse du trafic des gouvernements.</string>
+     <string name="menu_settings">Paramètres</string>
+     <string name="menu_log">Journal</string>
+diff --git a/app/src/main/res/values-ga/strings.xml b/app/src/main/res/values-ga/strings.xml
+index aa1fac9..af770a0 100644
+--- a/app/src/main/res/values-ga/strings.xml
++++ b/app/src/main/res/values-ga/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Is aip seachfhreastalaí saor in aisce é Orbot a chumhachtaíonn aipeanna eile an t-idirlíon a úsáid ar bhealach níos sláine. Úsáideann Orbot Tor chun do thrácht Idirlín a chriptiú agus ansin cuireann sé i bhfolach é trí phreabadh trí shraith ríomhairí ar fud an domhain. Is bogearraí saor in aisce agus líonra oscailte é Tor a chabhraíonn leat cosaint a dhéanamh i gcoinne cineál faireachais líonra a bhagraíonn saoirse phearsanta agus príobháideacht, gníomhaíochtaí agus caidrimh ghnó rúnda, agus slándáil stáit ar a dtugtar anailís tráchta.</string>
+     <string name="menu_settings">Socruithe Orbot</string>
+     <string name="system_vpn_settings">Socruithe VPN Android</string>
+diff --git a/app/src/main/res/values-gl/strings.xml b/app/src/main/res/values-gl/strings.xml
+index e762016..d4b1c36 100644
+--- a/app/src/main/res/values-gl/strings.xml
++++ b/app/src/main/res/values-gl/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot é unha aplicación de proxy libre que permite a outras aplicacións usar a internet dun xeito máis seguro. Orbot usa Tor para encriptar o teu tráfico de internet ocultando e rebotándoo a través dunha serie de ordenadores ao redor do mundo. Tor é software libre e unha rede aberta que axuda a defenderte contra unha forma de vixiancia na rede que ameaza a liberdade e privacidade persoal, actividades confidenciáis de negocios e relacións, e estado de seguridade coñecido como análise de tráfico.</string>
+     <string name="menu_settings">Axustes</string>
+     <string name="menu_log">Rexistro (log)</string>
+diff --git a/app/src/main/res/values-guc/strings.xml b/app/src/main/res/values-guc/strings.xml
+index 7cf1fd5..6f693ae 100644
+--- a/app/src/main/res/values-guc/strings.xml
++++ b/app/src/main/res/values-guc/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version='1.0' encoding='UTF-8'?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot shia wane a\'yataaya maliasat, akaalinjia tü wane a\'yataayaakalüirua süpüla anainjainjatüin shia\'yataaya. Orbot a\'yataasü sulu\'u \"internet\" süka wane kanüliasü Tor je süchikijee sunujuluin sulu\'u wane kojuyasü \"computador\" sainküsü mmakat. Tor maliasat je taashisü süpüla sa\'inmajüin pia suulia eekai mojulaweein pümüin wanaa sümaa pi\'yataain sulu\'u \"internet\".</string>
+     <string name="menu_settings">Anaata</string>
+     <string name="menu_log">Sünüliamajatu</string>
+diff --git a/app/src/main/res/values-gum/strings.xml b/app/src/main/res/values-gum/strings.xml
+index 9ecd366..48ec0e3 100644
+--- a/app/src/main/res/values-gum/strings.xml
++++ b/app/src/main/res/values-gum/strings.xml
+@@ -1,7 +1,6 @@
+ <?xml version='1.0' encoding='UTF-8'?>
+ <resources>
+-  <string name="app_name">Orbot
+-</string>
++  <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbotpe chi anwei kɵmɵn ikpape internetyu mentra kenamarmɵ chine maramtik kɵn. Orbotpe, internet yu wammeran mentra lasrpitsɵsrkɵmɵntrappe Tor teik tɵka wetɵ ashmɵntrai isua marik kɵn, trek chippe chi wam merane esekawa ampumai imai purep ipik kɵn pɵrashmerayu ik pirau mupa kuin pɵrap. Torpe kan software kɵn mayaelai chi anwei kɵmɵ, incha chu puisrɵ, kape chu pasriksrɵpe, wam kerilan mu kɵpen wampikelɵ wetɵ ashmɵntrai purukupik kɵn, trek tɵwai chutɵ kucha maya misakwan aship pasrapik Estado teik wan purukupik kɵn, kan \"analisis de tráfico\" teik tɵka.</string>
+     <string name="menu_settings">Tamaramtelɵ</string>
+     <string name="menu_log">Munchi keeramik</string>
+diff --git a/app/src/main/res/values-hi/strings.xml b/app/src/main/res/values-hi/strings.xml
+index 073aed3..8da992f 100644
+--- a/app/src/main/res/values-hi/strings.xml
++++ b/app/src/main/res/values-hi/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">ऑरबॉट</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">ऑरबॉट एक मुफ्त प्रॉक्सी ऐप है जो दूसरे ऐपों को इंटरनेट बेहतर सुरक्षा के साथ इस्तेमाल करने देता है। ऑरबॉट आपके इंटरनेट टैफिक को एन्क्रिप्ट करने और छुपाने के लिए टॉर इस्तेमाल करता है। टॉर एक मुफ्त सॉफ्टवेयर और एक खुला नेटवर्क है जो आपको नेटवर्क निगरानी के एक टाइप (जिससे निजी आज़ादी और गोपनियता, निजी कारोबारी काम और रिश्ते में नुकसान हो सकता है) और ट्रैफिक विश्लेषण से बचाता है।</string>
+     <string name="menu_settings">सेटिंग</string>
+     <string name="menu_log">लॉग</string>
+diff --git a/app/src/main/res/values-hr-rHR/strings.xml b/app/src/main/res/values-hr-rHR/strings.xml
+index 632ef03..f63c628 100644
+--- a/app/src/main/res/values-hr-rHR/strings.xml
++++ b/app/src/main/res/values-hr-rHR/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot je besplatna proxy aplikacija koja omogućuje ostalim aplikacijama da koriste internet sigurnije. Orbot koristi Tor za enkripciju Vašeg Internet prometa, a zatim ga skriva šaljući ga kroz seriju računala diljem svijeta. Tor je besplatan software i otvorena mreža koja pomaže u borbi protiv nadzora mreže koji ugrožava osobne slobode i privatnost, povjerljive poslovne aktivnosti i odnose, te pomaže u borbi protiv analize prometa.</string>
+     <string name="menu_settings">Orbot postavke</string>
+     <string name="menu_log">Dnevnik</string>
+diff --git a/app/src/main/res/values-hu/strings.xml b/app/src/main/res/values-hu/strings.xml
+index b5268f4..10254c9 100644
+--- a/app/src/main/res/values-hu/strings.xml
++++ b/app/src/main/res/values-hu/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Az Orbot egy ingyenes proxy alkalmazás, ami képessé tesz alkalmazásokat, hogy biztonságosabban használhassák az internetet. Az Orbot Tor-t használ, hogy titkosítsa az internetforgalmadat és elrejtse azáltal, hogy pattogtatja számítógépek sorozatain keresztül a világ körül. A Tor ingyenes szoftver és nyitott hálózat, ami segít megvédeni a hálózati felügyelettől, ami fenyegeti a személyi szabadságot és magánéletet, a bizalmas céges tevékenységeket és kapcsolatokat, és állambiztonság címén a forgalomelemzéstől.</string>
+     <string name="menu_settings">Beállítások</string>
+     <string name="menu_log">Log</string>
+diff --git a/app/src/main/res/values-hy-rAM/strings.xml b/app/src/main/res/values-hy-rAM/strings.xml
+index 9b64475..ff3e2ad 100644
+--- a/app/src/main/res/values-hy-rAM/strings.xml
++++ b/app/src/main/res/values-hy-rAM/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_about">Մասին</string>
+     <string name="menu_exit">Ելք</string>
+     <!--Welcome Wizard strings (DJH)-->
+diff --git a/app/src/main/res/values-ia/strings.xml b/app/src/main/res/values-ia/strings.xml
+index 22edefd..f7396ee 100644
+--- a/app/src/main/res/values-ia/strings.xml
++++ b/app/src/main/res/values-ia/strings.xml
+@@ -26,7 +26,7 @@
+     <string name="next">Sequente</string>
+     <string name="apps_other_apps">Altere applicationes</string>
+     <string name="no_internet_title">Connecter te a internet</string>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="no_internet_subtitle">Tu besonia un connexion de Internet pro usar Orbot.</string>
+     <string name="power_user_mode">Modo de usator avantiate</string>
+     <string name="option_only_on_wifi">Solmente in Wi-Fi</string>
+diff --git a/app/src/main/res/values-in/strings.xml b/app/src/main/res/values-in/strings.xml
+index 7b660e3..b450b74 100644
+--- a/app/src/main/res/values-in/strings.xml
++++ b/app/src/main/res/values-in/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot adalah aplikasi proxy gratis yang membuat aplikasi-aplikasi lainnya dapat terkoneksi dengan internet secara aman. Orbot menggunakan Tor untuk mengenkripsi hubungan internet Anda dan menyalurkannya melewati berbagai komputer di seluruh dunia. Tor adalah software gratis dan layanan terbuka, yang membantu Anda menghindari pengawasan jaringan yang mengancam kebebasan pribadi dan privasi, aktivitas bisnis rahasia dan relasi, serta keamanan negara yang dikenal dengan analisis traffic.</string>
+     <string name="menu_settings">Pengaturan Orbot</string>
+     <string name="menu_log">Log</string>
+diff --git a/app/src/main/res/values-is/strings.xml b/app/src/main/res/values-is/strings.xml
+index ca16c5c..6ce0109 100644
+--- a/app/src/main/res/values-is/strings.xml
++++ b/app/src/main/res/values-is/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot er frjálst og ókeypis milliþjónsforrit (proxy) sem gerir öðrum forritum kleift að nota veraldarvefinn á öruggari hátt. Orbot notar Tor til að dulkóða umferð þína á netinu og felur hana svo með að hoppa í gegnum fjölda tölva um allan heim. Tor er frjáls hugbúnaður og opið net sem aðstoðar þig við að verjast eftirliti á netinu sem vinnur gegn frelsi einkalífsins og friðhelgi; vinnur gegn viðkvæmum viðskiptamálum og samböndum og þeirri tegund ríkisöryggis sem þekkt er sem umferðargreining.</string>
+     <string name="menu_settings">Stillingar Orbot</string>
+     <string name="menu_log">Atvikaskráning</string>
+diff --git a/app/src/main/res/values-it/strings.xml b/app/src/main/res/values-it/strings.xml
+index e75bafe..0754c80 100644
+--- a/app/src/main/res/values-it/strings.xml
++++ b/app/src/main/res/values-it/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot è un\'app proxy libera che permette ad altre app di accedere a internet in modo più sicuro. Orbot usa Tor per cifrare il traffico internet e poi lo nasconde facendolo rimbalzare attraverso una serie di computer nel mondo. Tor è un software libero e una rete aperta che aiuta a difendersi da una forma di sorveglianza che minaccia libertà e privacy personale, le attività e le relazioni commerciali riservate e la sicurezza dello Stato, nota come analisi del traffico.</string>
+     <string name="menu_settings">Impostazioni di Orbot</string>
+     <string name="menu_log">Registro (log)</string>
+diff --git a/app/src/main/res/values-iw/strings.xml b/app/src/main/res/values-iw/strings.xml
+index 0e7884f..52f747a 100644
+--- a/app/src/main/res/values-iw/strings.xml
++++ b/app/src/main/res/values-iw/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot היא אפליקציית פרוקסי חינמית המאפשרת לאפליקציות אחרות להשתמש באינטרנט בבטחה. Orbot נעזרת ב-Tor כדי להצפין את תעבורת האינטרנט שלך ולהסוותה באמצעותה ניתובה דרך מספר מחשבים ברחבי העולם. Tor היא תוכנה חופשית ורשת פתוחה המסייעת לך להתגונן מפני סוג ניטור רשת הידוע כניתוח תעבורה שמאיים על פרטיות, חירות אישית, פעילויות עסקיות, מערכות יחסים חשאיות ואבטחת מדינה.</string>
+     <string name="menu_settings">הגדרות Orbot</string>
+     <string name="menu_log">רישום</string>
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+index 43f7d3e..2b952f4 100644
+--- a/app/src/main/res/values-ja/strings.xml
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot は、より安全にインターネットを使用するために他のアプリを強化する無料のプロキシーアプリです。Orbot は Tor を使ってインターネットトラフィックを暗号化し、世界中のコンピュータを経由することでトラフィックを隠します。Tor はフリーソフトウェアであり、個人の自由やプライバシーを侵害し、機密のビジネス活動や人間関係のトラフィック解析を行う国家安全保障という名目のネットワーク監視から身を守るためのオープンネットワークです。</string>
+     <string name="menu_settings">Orbot の設定</string>
+     <string name="menu_log">履歴</string>
+diff --git a/app/src/main/res/values-kn-rIN/strings.xml b/app/src/main/res/values-kn-rIN/strings.xml
+index 4f31121..702d251 100644
+--- a/app/src/main/res/values-kn-rIN/strings.xml
++++ b/app/src/main/res/values-kn-rIN/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">ಆರ್ಬೋಟ್</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_about">ಬಗ್ಗೆ</string>
+     <string name="set_locale_title">ಭಾಷೆ</string>
+     <string name="name">Name</string>
+diff --git a/app/src/main/res/values-ko/strings.xml b/app/src/main/res/values-ko/strings.xml
+index 6a2b657..26c5bfb 100644
+--- a/app/src/main/res/values-ko/strings.xml
++++ b/app/src/main/res/values-ko/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot은 다른 앱이 인터넷을 더 안전하게 이용할 수 있도록 도와주는 무료 프록시 앱입니다. Orbot은 Tor를 이용하여 여러분의 인터넷 트래픽을 암호화하고 전 세계에 연결된 컴퓨터를 거쳐서 숨깁니다. Tor는 무료 소프트웨어이면서 개방 네트워크로서 여러분을 개인의 자유, 사생활, 은밀한 사업 활동, 관계, 국가 안보를 위협하는 네트워크 감시인 트래픽 분석으로부터 보호합니다.</string>
+     <string name="menu_settings">Orbot 설정</string>
+     <string name="menu_log">로그</string>
+diff --git a/app/src/main/res/values-lt-rLT/strings.xml b/app/src/main/res/values-lt-rLT/strings.xml
+index ea726d4..7edadf5 100644
+--- a/app/src/main/res/values-lt-rLT/strings.xml
++++ b/app/src/main/res/values-lt-rLT/strings.xml
+@@ -9,7 +9,7 @@
+     <!--TipsAndTricks screen-->
+     <!--Transparent Proxy screen-->
+     <string name="menu_settings">Nustatymai</string>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="enter_exclude_nodes">Įveskite neįtrauktinus mazgus</string>
+     <string name="pref_disable_ipv4_summary">Nurodo išėjimams nesijungti prie IPv4 adresų</string>
+     <string name="pref_prefer_ipv6_summary">Nurodo, kad pirmenybė teikiama IPv6 adresams</string>
+diff --git a/app/src/main/res/values-lv/strings.xml b/app/src/main/res/values-lv/strings.xml
+index adce5aa..8160b4b 100644
+--- a/app/src/main/res/values-lv/strings.xml
++++ b/app/src/main/res/values-lv/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot ir starpniekserveru bezmaksas lietotne, kas sniedz iespēju citām lietotnēm drošāk lietot internetu. Orbot izmanto Tor, lai šifrētu Jūsu interneta datplūsmu, tad to paslēpj, pārsūtot to caur daudziem datoriem visā pasaulē. Tor ir bezmaksas programmatūra un atvērts tīkls, kas palīdz Jums aizsargāties pret tīkla uzraudzības veidu - datplūsmas analīzi -, ar kuras palīdzību tiek apdraudēta personiskā brīvība un privātums, konfidenciālas lietišķas darbības un attiecības, kā arī valsts drošība.</string>
+     <string name="menu_settings">Orbot iestatījumi</string>
+     <string name="menu_log">Žurnāls</string>
+diff --git a/app/src/main/res/values-mk/strings.xml b/app/src/main/res/values-mk/strings.xml
+index 333577c..0a34860 100644
+--- a/app/src/main/res/values-mk/strings.xml
++++ b/app/src/main/res/values-mk/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot е слободна прокси апликација која им овозможува на другите апликации да го користат Интернетот побезбедно. Orbot користи Tor за енкриптирање на интернет сообраќајот, а потоа го сокрива и го потскокнува преку серија компјутери низ целиот свет. Tor е слободен софтвер и отворена мрежа кој ви помага да се одбарните од форми на надзор на мрежата кој им се заканува на вашата лична слобода и приватност, доверливите деловни активности и односи, и државната безбедност позната како анализа на сообраќајот.</string>
+     <string name="menu_settings">Поставки</string>
+     <string name="menu_log">Дневник</string>
+diff --git a/app/src/main/res/values-ml/strings.xml b/app/src/main/res/values-ml/strings.xml
+index 16286a4..df4ecf3 100644
+--- a/app/src/main/res/values-ml/strings.xml
++++ b/app/src/main/res/values-ml/strings.xml
+@@ -14,7 +14,7 @@
+     <string name="save">സംരക്ഷിക്കുക</string>
+     <string name="name">Name</string>
+     <string name="disable">പ്രവർത്തനരഹിതമാക്കു </string>
+-    <string name="app_name">ഓര്‍ബോട്ട്</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="set_locale_title">ഭാഷ</string>
+     <string name="trying_to_connect_title">കണ്ണെക്റ്റിംഗ് / ബന്ധിപ്പിക്കുന്നു ..</string>
+     <string name="version">പതിപ്പ് :</string>
+diff --git a/app/src/main/res/values-mr-rIN/strings.xml b/app/src/main/res/values-mr-rIN/strings.xml
+index 93336b0..5719ba7 100644
+--- a/app/src/main/res/values-mr-rIN/strings.xml
++++ b/app/src/main/res/values-mr-rIN/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">ऑर्बॉट एक विनामूल्य प्रॉक्सी अॅप आहे जो इतर अॅप्सना इंटरनेटचा अधिक सुरक्षितपणे वापर करण्यास सक्षम करते. ऑर्बॉट आपल्या इंटरनेट रहदारीची एन्क्रिप्ट करण्यासाठी टोरचा वापर करते आणि नंतर जगभरातील संगणकांच्या मालिकेद्वारे उडी मारून लपवते. टोर हा एक विनामूल्य सॉफ्टवेअर आणि एक खुला नेटवर्क आहे जो आपल्याला नेटवर्क स्वतंत्रता आणि गोपनीयता, गोपनीय व्यवसाय क्रियाकलाप आणि नातेसंबंध आणि रहदारी विश्लेषणास म्हणून ओळखल्या जाणार्या राज्य सुरक्षेस धमकी देणार्या नेटवर्क निरीक्षणाचे रक्षण करण्यास मदत करते.</string>
+     <!--Welcome Wizard strings (DJH)-->
+     <!--END Welcome Wizard strings (DJH)-->
+diff --git a/app/src/main/res/values-ms-rMY/strings.xml b/app/src/main/res/values-ms-rMY/strings.xml
+index 86dfb03..8e8b37a 100644
+--- a/app/src/main/res/values-ms-rMY/strings.xml
++++ b/app/src/main/res/values-ms-rMY/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_settings">Tetapan</string>
+     <string name="menu_log">Log</string>
+     <string name="menu_about">Tentang</string>
+diff --git a/app/src/main/res/values-my/strings.xml b/app/src/main/res/values-my/strings.xml
+index 466be09..e3d4a3b 100644
+--- a/app/src/main/res/values-my/strings.xml
++++ b/app/src/main/res/values-my/strings.xml
+@@ -27,7 +27,7 @@
+     <string name="next">ရှေ့ဆက်ရန်</string>
+     <string name="menu_more">နောက်ထပ်</string>
+     <string name="confirm">အတည်ပြုရန်</string>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="set_transport">သယ်ယူပို့ဆောင်ရေး သတ်မှတ်ပါ</string>
+     <string name="btn_choose_apps">App မ်ားေရြးမည္</string>
+ </resources>
+diff --git a/app/src/main/res/values-nah/strings.xml b/app/src/main/res/values-nah/strings.xml
+index 2ec3329..fd978a5 100644
+--- a/app/src/main/res/values-nah/strings.xml
++++ b/app/src/main/res/values-nah/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Tepoztlatlatquitl proxy ahmotlazotli  Orbot, mitzmaca netlacaneconiliztli. Orbot tlamanitiliz Tor pampa nahuati ichtaca amatlacuiloli  nochi tepoztlapohualoni in tlalticpac. Tor ca tlanemacuatextli ihuan metlatl tlapouhqui inin quipalehui huicpa pihpiyaliztli, ihuan quicuitlauh tlacaxoxouhcayotl ihuan tlacaconemiliztli ica hueyi altepetl. </string>
+     <string name="menu_settings">Yectlalia tlamantli</string>
+     <string name="menu_log">Log</string>
+diff --git a/app/src/main/res/values-nb/strings.xml b/app/src/main/res/values-nb/strings.xml
+index 08302af..ea2e645 100644
+--- a/app/src/main/res/values-nb/strings.xml
++++ b/app/src/main/res/values-nb/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot er et friprog-mellomtjeningsprogram som gjør det mulig for andre programmer å bruke Internett sikrere. Orbot bruker Tor for å kryptere din Internettrafikk, og skjuler da din trafikk ved å sende trafikken gjennom en lang rekke datamaskiner over hele verden. Tor er fri programvare, og et åpent nettverk som hjelper deg å forsvare deg mot en form for nettverksovervåking som truer din personlige frihet og privatliv, konfidensiell bedriftsvirksomhet og relasjoner, og statlig snoking kjent som trafikkanalyse.</string>
+     <string name="menu_settings">Innstillinger</string>
+     <string name="menu_log">Logg</string>
+diff --git a/app/src/main/res/values-nl/strings.xml b/app/src/main/res/values-nl/strings.xml
+index de823c4..d4d74b6 100644
+--- a/app/src/main/res/values-nl/strings.xml
++++ b/app/src/main/res/values-nl/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot is een vrije proxy-app die het andere apps mogelijk maakt het internet veiliger te gebruiken. Orbot gebruikt Tor om je internetverkeer te versleutelen en het vervolgens te verhullen het door het door een serie computers over de hele wereld te routeren. Tor is vrije software en een open netwerk dat je helpt te verdedigen tegen een vorm van netwerktoezicht, genaamd \'verkeersanalyse\', die persoonlijke vrijheid en privacy, vertrouwelijke bedrijfsactiviteiten en relaties en staatsveiligheid bedreigt.</string>
+     <string name="menu_settings">Orbot-instellingen</string>
+     <string name="menu_log">Logboek</string>
+diff --git a/app/src/main/res/values-pbb/strings.xml b/app/src/main/res/values-pbb/strings.xml
+index 269828a..2e9e8d7 100644
+--- a/app/src/main/res/values-pbb/strings.xml
++++ b/app/src/main/res/values-pbb/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">ORBOT</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">ORBOTa’ teeçx PROXY’ dewemee vxiswa’ja’, naayu’ vxite çaam wejxatxku ũukhmee kmajĩ’ji’. ORBOTa’ TORa’sku kseelpi’ji’ mjĩitx jxpa’yahtx jxaawkaan. TORa’ vxite çaam wejxa’, txa’wẽyçxa dewewa’jme’, na’ wala pu’çxhin kĩhsupa jiyuwẽte ki’ kwe’sx mjĩitx nwe’wek peethegkameen; sa’ ũukhmee vxiswa’ja’.</string>
+     <string name="menu_settings">Phewu’jwa’</string>
+     <string name="menu_log">Yase akhçxa jxaawnxi </string>
+diff --git a/app/src/main/res/values-pl/strings.xml b/app/src/main/res/values-pl/strings.xml
+index 07c61a9..e5dce2e 100644
+--- a/app/src/main/res/values-pl/strings.xml
++++ b/app/src/main/res/values-pl/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot to bezpłatna aplikacja proxy, która umożliwia innym aplikacjom bezpieczniejsze korzystanie z Internetu. Orbot używa sieci Tor do szyfrowania ruchu internetowego, a następnie ukrywa go, przechodząc przez szereg komputerów na całym świecie. Tor to darmowe oprogramowanie i otwarta sieć, która pomaga bronić się przed formą nadzoru sieci, która zagraża wolności osobistej i prywatności, poufnym działaniom i relacjom biznesowym oraz bezpieczeństwu państwa, znanym jako analiza ruchu.</string>
+     <string name="menu_settings">Ustawienia Orbota</string>
+     <string name="menu_log">Dziennik</string>
+diff --git a/app/src/main/res/values-ps/strings.xml b/app/src/main/res/values-ps/strings.xml
+index 67d57f5..06baf25 100644
+--- a/app/src/main/res/values-ps/strings.xml
++++ b/app/src/main/res/values-ps/strings.xml
+@@ -17,7 +17,7 @@
+     <string name="menu_settings">امستنې</string>
+     <string name="menu_about">په اړه</string>
+     <string name="menu_exit">Exit</string>
+-    <string name="app_name">اوربوټ</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="hidden_services">د Onion خدمات</string>
+     <string name="set_transport">لیږد تنظیم کړئ</string>
+     <string name="btn_choose_apps">کاریالونه ټاکل</string>
+diff --git a/app/src/main/res/values-pt-rBR/strings.xml b/app/src/main/res/values-pt-rBR/strings.xml
+index f5bca9c..2473f26 100644
+--- a/app/src/main/res/values-pt-rBR/strings.xml
++++ b/app/src/main/res/values-pt-rBR/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot é um aplicativo de proxy livre que permite que outros aplicativos acessem a internet com mais segurança. Orbot usa o Tor para criptografar seu tráfego na internet e então o esconde \"pulando\" entre uma série de computadores ao redor do mundo. Tor é um software livre e de rede aberta que ajuda você a se defender de certas formas de vigilância que ameaçam privacidade e liberdade pessoais, atividades e relações comerciais confidenciais e segurança estatal conhecida como análise de tráfego.</string>
+     <string name="menu_settings">Configurações do Orbot</string>
+     <string name="menu_log">Registro</string>
+diff --git a/app/src/main/res/values-pt-rPT/strings.xml b/app/src/main/res/values-pt-rPT/strings.xml
+index 181f258..f48bf9f 100644
+--- a/app/src/main/res/values-pt-rPT/strings.xml
++++ b/app/src/main/res/values-pt-rPT/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot é uma app de proxy livre que capacita outras aplicações a usar a internet com mais segurança. O Orbot usa o Tor para criptografar o seu tráfego na internet e então o esconde \"saltando\" entre uma série de computadores ao redor do mundo. Tor é um software livre e de rede aberta que ajuda a se defender de certas formas de vigilância que ameaçam privacidade e liberdade pessoais, atividades e relações comerciais confidenciais e segurança estatal conhecida como análise de tráfego.</string>
+     <string name="menu_settings">Definições do Orbot</string>
+     <string name="menu_log">Registo</string>
+diff --git a/app/src/main/res/values-ro-rRO/strings.xml b/app/src/main/res/values-ro-rRO/strings.xml
+index 9b12ebc..5453b1f 100644
+--- a/app/src/main/res/values-ro-rRO/strings.xml
++++ b/app/src/main/res/values-ro-rRO/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot este o aplicaţie gratuită de proxy care permite altor aplicaţii să folosească internetul în siguranţă. Orbot foloseşte Tor pentru a cripta traficul de internet după care îl ascunde printr-o serie de calculatoare din întreaga lume. Tor este un program gratuit si o reţea deschisă care te ajută să te aperi de monitorizarea reţelelor, lucru care ameninţă libertatea personală şi intimitatea, activităţi confidenţiale legate de afaceri si relaţii personale şi de analiza traficului.</string>
+     <string name="menu_settings">Setări Orbot</string>
+     <string name="menu_log">log</string>
+diff --git a/app/src/main/res/values-ru/strings.xml b/app/src/main/res/values-ru/strings.xml
+index dfbb0f2..5b4d9ac 100644
+--- a/app/src/main/res/values-ru/strings.xml
++++ b/app/src/main/res/values-ru/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot — это бесплатный инструмент, который позволяет другим приложениям использовать интернет более безопасно, используя Tor для шифрования вашего интернет-трафика, пропуская его через ряд компьютеров по всему миру. Tor — это бесплатное программное обеспечение и открытая сеть, которая помогает вам защититься от формы сетевого наблюдения, угрожающей личной свободе и конфиденциальности, конфиденциальной деловой активности и отношениям, а также государственной безопасности, известной как анализ трафика.</string>
+     <string name="menu_settings">Настройки Orbot</string>
+     <string name="menu_log">Логи</string>
+diff --git a/app/src/main/res/values-si-rLK/strings.xml b/app/src/main/res/values-si-rLK/strings.xml
+index 1b1565d..f755556 100644
+--- a/app/src/main/res/values-si-rLK/strings.xml
++++ b/app/src/main/res/values-si-rLK/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="status_starting_up">Orbot ආරම්භ කරමින්…</string>
+     <string name="status_activated">Tor ජාලයට සබැදියි</string>
+     <string name="status_disabled">Orbot ක්‍රියාවිරහිත කර ඇත </string>
+diff --git a/app/src/main/res/values-sk-rSK/strings.xml b/app/src/main/res/values-sk-rSK/strings.xml
+index 67a64b9..31fbb7c 100644
+--- a/app/src/main/res/values-sk-rSK/strings.xml
++++ b/app/src/main/res/values-sk-rSK/strings.xml
+@@ -8,7 +8,7 @@
+     <!--Permissions screen-->
+     <!--TipsAndTricks screen-->
+     <!--Transparent Proxy screen-->
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot je bezplatná aplikácia proxy, ktorá umožňuje iným aplikáciám bezpečnejšie využívať internet. Orbot používa Tor na šifrovanie vášho internetového prenosu a potom ho skryje tým, že skáče po sérii počítačov po celom svete. Tor je slobodný softvér a otvorená sieť, ktorá vám pomáha brániť proti určitému druhu sieťového dohľadu, ktorý ohrozuje osobnú slobodu a súkromie, dôverné obchodné činnosti a vzťahy a štátnu bezpečnosť známu ako dopravná analýza.</string>
+     <string name="menu_settings">Nastavenia</string>
+     <string name="menu_log">Denník</string>
+diff --git a/app/src/main/res/values-sl/strings.xml b/app/src/main/res/values-sl/strings.xml
+index 15f0f1d..22b0c07 100644
+--- a/app/src/main/res/values-sl/strings.xml
++++ b/app/src/main/res/values-sl/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_settings">Nastavitve</string>
+     <string name="menu_log">Dnevnik</string>
+     <string name="menu_about">O programu</string>
+diff --git a/app/src/main/res/values-sn/strings.xml b/app/src/main/res/values-sn/strings.xml
+index bbbce85..21ff5ae 100644
+--- a/app/src/main/res/values-sn/strings.xml
++++ b/app/src/main/res/values-sn/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_settings">Zvamada</string>
+     <string name="menu_about">Maererano</string>
+     <string name="menu_exit">Buda</string>
+diff --git a/app/src/main/res/values-sq/strings.xml b/app/src/main/res/values-sq/strings.xml
+index 4fcac77..4cd8764 100644
+--- a/app/src/main/res/values-sq/strings.xml
++++ b/app/src/main/res/values-sq/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot është një aplikacion i lirë ndërmjetësish që i bën aplikacionet e tjera ta përdorin internetin në mënyrë më të siguruar. Orbot-i përdor Tor-in për të fshehtëzuar trafikun tuaj Internet dhe mandej e fsheh duke e kaluar përmes një vargu kompjuterash nëpër botë. Tor-i është <em>software</em> i lirë dhe një rrjet i hapët që ju ndihmon të mbroheni nga një formë survejimi rrjetesh e cila kërcënon lirinë dhe privatësinë personale, veprimtarinë dhe marrëdhëniet rezervat në biznesi dhe sigurinë shtetërore, e njohur si analizim trafiku.</string>
+     <string name="menu_settings">Rregullime Orbot-i</string>
+     <string name="menu_about">Mbi</string>
+diff --git a/app/src/main/res/values-sv/strings.xml b/app/src/main/res/values-sv/strings.xml
+index 471e5c0..9f1e0c9 100644
+--- a/app/src/main/res/values-sv/strings.xml
++++ b/app/src/main/res/values-sv/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot är en kostnadsfri proxyapp som gör det möjligt för andra appar att använda internet säkrare. Orbot använder Tor för att kryptera internettrafiken och döljer den genom att skicka den via en serie datorer runt om i världen. Tor är fri programvara och ett öppet nätverk som hjälper dig att skydda dig mot en form av nätverksövervakning som hotar personlig frihet och integritet, konfidentiell affärsverksamhet och relationer samt statlig säkerhet, kallad trafikanalys.</string>
+     <string name="menu_settings">Orbots inställningar</string>
+     <string name="menu_log">Logg</string>
+diff --git a/app/src/main/res/values-ta/strings.xml b/app/src/main/res/values-ta/strings.xml
+index 63279cf..48fddef 100644
+--- a/app/src/main/res/values-ta/strings.xml
++++ b/app/src/main/res/values-ta/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">ஆர்பாட் </string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">ஆர்பாட், இன்னும பாதுகாப்பான முறையில் இணைய பயன்படுத்த மற்ற பயன்பாடுகள் பலப்படுத்துகிறார் என்று ஒரு இலவச ப்ராக்ஸி பயன்பாடு ஆகும். ஆர்பாட் உங்கள் இணைய போக்குவரத்து குறியாக்க தோர் பயன்படுத்துகிறது மற்றும் அதன் பின்னர் உலகம் முழுவதும் கணினிகள் ஒரு தொடர்மூலம் எதிர்க்கிறது அதை மறுத்தவர். தோர் இலவச மென்பொருள் மற்றும் நீங்கள் போக்குவரத்து பகுப்பாய்வு என்ற தனிப்பட்ட சுதந்திரம் மற்றும் தனியுரிமை, ரகசிய வணிக நடவடிக்கைகள் மற்றும் உறவுகள், மற்றும் மாநில பாதுகாப்பை அச்சுறுத்தும் நெட்வொர்க் கண்காணிப்பு வடிவ எதிராகப் பாதுகாக்க உதவுகிறது என்று ஒரு திறந்த நெட்வொர்க் ஆகும்.</string>
+     <string name="menu_settings">சுற்றுப்பாதை அமைப்புகள்</string>
+     <string name="menu_log">பதிவுகள்</string>
+diff --git a/app/src/main/res/values-th/strings.xml b/app/src/main/res/values-th/strings.xml
+index 4b3f5df..3feb0fa 100644
+--- a/app/src/main/res/values-th/strings.xml
++++ b/app/src/main/res/values-th/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">โออาร์บอท</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot คือแอปพร็อกซีฟรีที่ช่วยเพิ่มประสิทธิภาพให้กับแอปอื่นๆ ให้สามารถใช้งานอินเตอร์เน็ตได้อย่างปลอดภัยมากขึ้น Orbot ใช้ Tor ในการเข้ารหัสการรับส่งข้อมูลทางอินเตอร์เน็ตของคุณและทำการซ่อนข้อมูลโดยการสะท้อนการเชื่อมต่อผ่านกลุ่มของเครื่องคอมพิวเตอร์ทั่วโลก Tor เป็นซอฟท์แวร์ฟรีและเป็นเครือข่ายแบบเปิดที่ช่วยปกป้องคุณจากการสอดส่องเครือข่ายที่คุกคามอิสรภาพและความเป็นส่วนตัวของผู้คน รักษาความลับทางธุรกิจและความสัมพันธ์ และการสร้างความปลอดภัยจากการวิเคราะห์การรับส่งข้อมูล</string>
+     <string name="menu_settings">การตั้งค่าโออาร์บอท</string>
+     <string name="menu_log">บันทึก</string>
+diff --git a/app/src/main/res/values-tk/strings.xml b/app/src/main/res/values-tk/strings.xml
+index 218350c..f0da534 100644
+--- a/app/src/main/res/values-tk/strings.xml
++++ b/app/src/main/res/values-tk/strings.xml
+@@ -3,7 +3,7 @@
+     <string name="pref_start_boot_title">Orbot-y Boot-da başladyň</string>
+     <string name="pref_start_boot_summary">Android enjamyňyz açylanda Orbot awtomatiki işe giriziň we Tor-y birikdiriň</string>
+     <string name="pref_proxy_password_summary">Proksi Paroly (Islege Görä)</string>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_settings">Sazlamalar</string>
+     <string name="menu_log">Hasaba gir</string>
+     <string name="menu_about">Hakynda</string>
+diff --git a/app/src/main/res/values-tl/strings.xml b/app/src/main/res/values-tl/strings.xml
+index f791b6b..73e05f6 100644
+--- a/app/src/main/res/values-tl/strings.xml
++++ b/app/src/main/res/values-tl/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_settings">Settings</string>
+     <string name="menu_log">Tala</string>
+     <string name="menu_about">Tungkol</string>
+diff --git a/app/src/main/res/values-tr/strings.xml b/app/src/main/res/values-tr/strings.xml
+index 1706aac..41d0634 100644
+--- a/app/src/main/res/values-tr/strings.xml
++++ b/app/src/main/res/values-tr/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot başka uygulamaların interneti daha güvenli olarak kullanmasını sağlayan özgür bir vekil sunucu uygulamasıdır. Orbot, Tor kullanarak internet trafiğinizi şifreler ve dünya üzerindeki pek çok farklı bilgisayardan geçirerek gizler. Tor kişisel özgürlüğünüze ve bilgilerinize, gizli ticari işlemlerinize ve ilişkilerinize, devlet güvenliğine karşı tehdit oluşturan ve trafik analizi olarak bilinen ağ izlemelerine karşı koruma sağlayan bir özgür yazılım ve açık ağdır.</string>
+     <string name="menu_settings">Orbot ayarları</string>
+     <string name="menu_log">Günlük</string>
+diff --git a/app/src/main/res/values-uk/strings.xml b/app/src/main/res/values-uk/strings.xml
+index 135d50b..9ec28eb 100644
+--- a/app/src/main/res/values-uk/strings.xml
++++ b/app/src/main/res/values-uk/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot - це безкоштовний проксі-сервер, який дає змогу іншим застосункам безпечніше користуватися інтернетом. Orbot використовує Tor для шифрування вашого інтернет-трафіку, а потім приховує його, пересилаючи через низку комп\'ютерів по всьому світу. Tor - це вільне програмне забезпечення і відкрита мережа, яка допомагає вам захиститися від форми мережевого стеження, що загрожує особистій свободі і приватності, конфіденційній діловій діяльності та відносинам, а також державній безпеці, відомої як аналіз трафіку.</string>
+     <string name="menu_settings">Налаштування Orbot</string>
+     <string name="menu_log">Журнал</string>
+diff --git a/app/src/main/res/values-ur/strings.xml b/app/src/main/res/values-ur/strings.xml
+index a2beaf1..ebadab8 100644
+--- a/app/src/main/res/values-ur/strings.xml
++++ b/app/src/main/res/values-ur/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">اوربوٹ</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">اوربوٹ ایک مفت پراکسی ایپ ہے جو دیگر ایپس کو انٹرنیٹ زیادہ محفوظ طریقے سے استعمال کرنے کے لیے با اختیار بناتی ہے۔ اوربوٹ آپ کی انٹرنیٹ ٹریفک کو اینکرپٹ کرنے کے لیے ٹور (Tor) کا استعمال کرتا ہے اور پھر اسے دنیا بھر کے کمپیوٹرز کے ایک سلسلے کے ذریعے گزار کر چھپا دیتا ہے۔ ٹور ایک مفت سافٹ ویئر اور ایک کھلا نیٹ ورک ہے جو آپ کو نیٹ ورک کی نگرانی کی ایک ایسی شکل کے خلاف دفاع کرنے میں مدد کرتا ہے جو ذاتی آزادی اور رازداری، خفیہ کاروباری سرگرمیوں اور تعلقات، اور ریاستی سلامتی کے لیے خطرہ ہے جسے ٹریفک تجزیہ کہا جاتا ہے۔</string>
+     <string name="menu_about">بارے میں</string>
+     <string name="pref_general_group">عمومی</string>
+diff --git a/app/src/main/res/values-uz/strings.xml b/app/src/main/res/values-uz/strings.xml
+index 283b0c3..ecfd923 100644
+--- a/app/src/main/res/values-uz/strings.xml
++++ b/app/src/main/res/values-uz/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="menu_settings">Moslamalar</string>
+     <string name="menu_about">Dastur haqida</string>
+     <string name="menu_exit">Chiqish</string>
+diff --git a/app/src/main/res/values-vi/strings.xml b/app/src/main/res/values-vi/strings.xml
+index f5a620b..f90b414 100644
+--- a/app/src/main/res/values-vi/strings.xml
++++ b/app/src/main/res/values-vi/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot là một ứng dụng proxy miễn phí làm cho các ứng dụng khác sử dụng internet một cách bảo mật hơn. Orbot sử dụng Tor để mã hóa lưu lượng Internet rồi ẩn nó bằng cách đưa qua một loạt máy tính trên khắp thế giới. Tor là phần mềm tự do và là một mạng lưới mở giúp bạn chống lại một dạng của sự giám sát trên mạng đe dọa quyền riêng tư và tự do cá nhân, những hoạt động và mối quan hệ bí mật trong kinh doanh, và an ninh tiểu bang được biết đến là phân tích lưu lượng mạng.</string>
+     <string name="menu_settings">Cài đặt Orbot</string>
+     <string name="menu_log">Nhật ký Log</string>
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index bd3dbf1..194cc8f 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot 是让其他应用更安全地使用互联网的免费代理应用。Orbot 使用 Tor 加密互联网流量，然后通过世界各地一系列计算机跳转来隐藏流量。Tor 是自由软件和开放网络，可帮您抵御称为流量分析的网络监控，网络监控威胁到个人自由和隐私、机密商业活动和关系以及政府安全。</string>
+     <string name="menu_settings">Orbot 设置</string>
+     <string name="menu_log">日志</string>
+diff --git a/app/src/main/res/values-zh-rTW/strings.xml b/app/src/main/res/values-zh-rTW/strings.xml
+index 426874c..ddaef57 100644
+--- a/app/src/main/res/values-zh-rTW/strings.xml
++++ b/app/src/main/res/values-zh-rTW/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot 是一款免費的網絡代理應用程式，用來保護其他應用程式的上網安全。Orbot 使用 Tor 在全球一系列的電腦間跳躍，達到加密並隱藏網路流量。Tor 是個自由軟體也是個開放網路，能幫您抵禦流量分析這種網路監控模式，它威脅到個人的自由與隱私、商業機密活動與商務關係、甚至威脅國家安全。</string>
+     <string name="menu_settings">Orbot 設定</string>
+     <string name="menu_log">記錄檔</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index f9c64c6..7563627 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?><!--suppress GrazieInspection -->
+ <resources>
+-    <string name="app_name">Orbot</string>
++    <string name="app_name">공부 타이머</string>
+     <string name="app_description">Orbot is a free proxy app that empowers other apps to use the internet more securely. Orbot uses Tor to encrypt your Internet traffic and then hides it by bouncing through a series of computers around the world. Tor is free software and an open network that helps you defend against a form of network surveillance that threatens personal freedom and privacy, confidential business activities and relationships, and state security known as traffic analysis.</string>
+     <string name="menu_settings">Orbot Settings</string>
+     <string name="system_vpn_settings">Android VPN Settings</string>
+diff --git a/app/src/main/res/values/study_timer.xml b/app/src/main/res/values/study_timer.xml
+new file mode 100644
+index 0000000..73f5471
+--- /dev/null
++++ b/app/src/main/res/values/study_timer.xml
+@@ -0,0 +1,20 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <color name="study_timer_icon_bg">#FF2BA47A</color>
++    <color name="study_timer_bg">#FF0F1A17</color>
++    <color name="study_timer_accent">#FF2BA47A</color>
++    <color name="study_timer_text">#FFF1F5F3</color>
++    <color name="study_timer_sub">#FF93A89F</color>
++
++    <style name="StudyTimerTheme" parent="Theme.MaterialComponents.DayNight.NoActionBar">
++        <item name="colorPrimary">@color/study_timer_accent</item>
++        <item name="colorPrimaryVariant">@color/study_timer_accent</item>
++        <item name="colorOnPrimary">#FFFFFFFF</item>
++        <item name="colorSecondary">@color/study_timer_accent</item>
++        <item name="colorOnSecondary">#FFFFFFFF</item>
++        <item name="android:windowBackground">@color/study_timer_bg</item>
++        <item name="android:statusBarColor">@color/study_timer_bg</item>
++        <item name="android:navigationBarColor">@color/study_timer_bg</item>
++        <item name="android:windowLightStatusBar">false</item>
++    </style>
++</resources>
