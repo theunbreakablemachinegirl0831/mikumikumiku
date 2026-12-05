@@ -57,43 +57,78 @@ index a884d5b..c5dc7c2 100644
      }
 diff --git a/app/src/main/java/org/torproject/android/timer/TimerActivity.kt b/app/src/main/java/org/torproject/android/timer/TimerActivity.kt
 new file mode 100644
-index 0000000..aead007
+index 0000000..74d0ee0
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/TimerActivity.kt
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,399 @@
 +package org.torproject.android.timer
 +
 +import android.content.Intent
 +import android.content.SharedPreferences
++import android.graphics.Typeface
 +import android.os.Bundle
 +import android.os.CountDownTimer
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
 +import android.os.VibrationEffect
 +import android.os.Vibrator
++import android.view.Gravity
++import android.view.View
 +import android.view.WindowManager
 +import android.widget.Button
++import android.widget.LinearLayout
++import android.widget.NumberPicker
 +import android.widget.TextView
++import android.widget.Toast
++import androidx.appcompat.app.AlertDialog
 +import androidx.appcompat.app.AppCompatActivity
-+import org.torproject.android.R
 +import org.torproject.android.OrbotActivity
++import org.torproject.android.R
 +import java.text.SimpleDateFormat
 +import java.util.Date
 +import java.util.Locale
 +
 +/**
-+ * The launcher screen: a plain study timer.
++ * The launcher screen: a study timer with a countdown timer and a stopwatch.
 + * Long-press the big clock to open the hidden connection screen (Orbot).
 + */
 +class TimerActivity : AppCompatActivity() {
++    private enum class Mode { TIMER, STOPWATCH }
++
 +    private lateinit var timeText: TextView
 +    private lateinit var statusText: TextView
 +    private lateinit var todayText: TextView
++    private lateinit var lapsText: TextView
 +    private lateinit var startButton: Button
++    private lateinit var resetButton: Button
++    private lateinit var lapButton: Button
++    private lateinit var modeTimerButton: Button
++    private lateinit var modeStopwatchButton: Button
++    private lateinit var presetRow: View
 +    private lateinit var prefs: SharedPreferences
 +
++    private var mode = Mode.TIMER
++
++    // Countdown timer state
 +    private var durationMs = 25 * 60_000L
 +    private var remainingMs = durationMs
-+    private var timer: CountDownTimer? = null
-+    private var running = false
++    private var countDown: CountDownTimer? = null
++    private var timerRunning = false
++
++    // Stopwatch state
++    private var swAccumulatedMs = 0L
++    private var swStartedAt = 0L
++    private var swRunning = false
++    private val laps = ArrayList<Long>()
++
++    private val handler = Handler(Looper.getMainLooper())
++    private val swTick = object : Runnable {
++        override fun run() {
++            if (mode == Mode.STOPWATCH) timeText.text = format(swElapsed(), true)
++            if (swRunning) handler.postDelayed(this, 50)
++        }
++    }
 +
 +    override fun onCreate(savedInstanceState: Bundle?) {
 +        super.onCreate(savedInstanceState)
@@ -103,32 +138,65 @@ index 0000000..aead007
 +        timeText = findViewById(R.id.timeText)
 +        statusText = findViewById(R.id.statusText)
 +        todayText = findViewById(R.id.todayText)
++        lapsText = findViewById(R.id.lapsText)
 +        startButton = findViewById(R.id.startButton)
++        resetButton = findViewById(R.id.resetButton)
++        lapButton = findViewById(R.id.lapButton)
++        modeTimerButton = findViewById(R.id.modeTimer)
++        modeStopwatchButton = findViewById(R.id.modeStopwatch)
++        presetRow = findViewById(R.id.presetRow)
 +
-+        findViewById<Button>(R.id.preset25).setOnClickListener { setDuration(25) }
-+        findViewById<Button>(R.id.preset50).setOnClickListener { setDuration(50) }
-+        findViewById<Button>(R.id.preset90).setOnClickListener { setDuration(90) }
-+        findViewById<Button>(R.id.resetButton).setOnClickListener { reset() }
-+        startButton.setOnClickListener { if (running) pause() else start() }
++        durationMs = prefs.getLong("last_duration", durationMs)
++        remainingMs = durationMs
 +
++        findViewById<Button>(R.id.preset25).setOnClickListener { setDuration(25 * 60_000L) }
++        findViewById<Button>(R.id.preset50).setOnClickListener { setDuration(50 * 60_000L) }
++        findViewById<Button>(R.id.preset90).setOnClickListener { setDuration(90 * 60_000L) }
++        findViewById<Button>(R.id.presetCustom).setOnClickListener { showCustomDialog() }
++        modeTimerButton.setOnClickListener { setMode(Mode.TIMER) }
++        modeStopwatchButton.setOnClickListener { setMode(Mode.STOPWATCH) }
++
++        startButton.setOnClickListener {
++            when (mode) {
++                Mode.TIMER -> if (timerRunning) pauseTimer() else startTimer()
++                Mode.STOPWATCH -> if (swRunning) pauseStopwatch() else startStopwatch()
++            }
++        }
++        resetButton.setOnClickListener {
++            when (mode) {
++                Mode.TIMER -> resetTimer()
++                Mode.STOPWATCH -> resetStopwatch()
++            }
++        }
++        lapButton.setOnClickListener { addLap() }
++
++        timeText.setOnClickListener {
++            if (mode == Mode.TIMER && !timerRunning) showCustomDialog()
++        }
 +        timeText.setOnLongClickListener {
 +            startActivity(Intent(this, OrbotActivity::class.java))
 +            true
 +        }
 +
 +        savedInstanceState?.also {
++            mode = if (it.getString("mode") == Mode.STOPWATCH.name) Mode.STOPWATCH else Mode.TIMER
 +            durationMs = it.getLong("duration", durationMs)
 +            remainingMs = it.getLong("remaining", durationMs)
++            swAccumulatedMs = it.getLong("sw_elapsed", 0L)
++            it.getLongArray("laps")?.also { saved -> laps.addAll(saved.toList()) }
 +        }
 +
-+        updateTime()
++        setMode(mode, force = true)
 +        updateToday()
 +    }
 +
 +    override fun onSaveInstanceState(outState: Bundle) {
 +        super.onSaveInstanceState(outState)
++        outState.putString("mode", mode.name)
 +        outState.putLong("duration", durationMs)
 +        outState.putLong("remaining", remainingMs)
++        outState.putLong("sw_elapsed", swElapsed())
++        outState.putLongArray("laps", laps.toLongArray())
 +    }
 +
 +    override fun onResume() {
@@ -136,59 +204,234 @@ index 0000000..aead007
 +        updateToday()
 +    }
 +
-+    private fun setDuration(minutes: Int) {
-+        if (running) return
-+        durationMs = minutes * 60_000L
-+        remainingMs = durationMs
-+        statusText.text = "준비"
-+        updateTime()
++    // ---------------------------------------------------------------- mode
++
++    private fun setMode(newMode: Mode, force: Boolean = false) {
++        if (!force && newMode == mode) return
++        if (!force && (timerRunning || swRunning)) {
++            Toast.makeText(this, "먼저 멈춘 다음 바꿔주세요", Toast.LENGTH_SHORT).show()
++            return
++        }
++        mode = newMode
++        val isTimer = mode == Mode.TIMER
++
++        modeTimerButton.alpha = if (isTimer) 1f else 0.45f
++        modeStopwatchButton.alpha = if (isTimer) 0.45f else 1f
++        modeTimerButton.setTypeface(null, if (isTimer) Typeface.BOLD else Typeface.NORMAL)
++        modeStopwatchButton.setTypeface(null, if (isTimer) Typeface.NORMAL else Typeface.BOLD)
++
++        presetRow.visibility = if (isTimer) View.VISIBLE else View.GONE
++        lapButton.visibility = if (isTimer) View.GONE else View.VISIBLE
++        lapsText.visibility = if (isTimer || laps.isEmpty()) View.GONE else View.VISIBLE
++
++        if (isTimer) {
++            timeText.text = format(remainingMs, false)
++            startButton.text = "시작"
++            statusText.text = "숫자를 누르면 시간을 바꿀 수 있어요"
++        } else {
++            timeText.text = format(swElapsed(), true)
++            startButton.text = if (swAccumulatedMs > 0) "계속" else "시작"
++            statusText.text = "스톱워치"
++            updateLaps()
++        }
 +    }
 +
-+    private fun start() {
++    // ---------------------------------------------------------------- timer
++
++    private fun setDuration(ms: Long) {
++        if (timerRunning) return
++        durationMs = ms
++        remainingMs = ms
++        prefs.edit().putLong("last_duration", ms).apply()
++        statusText.text = "준비"
++        timeText.text = format(remainingMs, false)
++    }
++
++    private fun showCustomDialog() {
++        if (timerRunning) return
++        val currentMinutes = (durationMs / 60_000L).toInt()
++
++        val hourPicker = NumberPicker(this).apply {
++            minValue = 0
++            maxValue = 9
++            value = (currentMinutes / 60).coerceIn(0, 9)
++        }
++        val minutePicker = NumberPicker(this).apply {
++            minValue = 0
++            maxValue = 59
++            value = currentMinutes % 60
++        }
++
++        fun label(text: String) = TextView(this).apply {
++            this.text = text
++            textSize = 16f
++            setPadding(12, 0, 28, 0)
++        }
++
++        val row = LinearLayout(this).apply {
++            orientation = LinearLayout.HORIZONTAL
++            gravity = Gravity.CENTER
++            setPadding(24, 24, 24, 8)
++            addView(hourPicker)
++            addView(label("시간"))
++            addView(minutePicker)
++            addView(label("분"))
++        }
++
++        AlertDialog.Builder(this)
++            .setTitle("타이머 시간 설정")
++            .setView(row)
++            .setPositiveButton("확인") { _, _ ->
++                val total = hourPicker.value * 60 + minutePicker.value
++                if (total == 0) {
++                    Toast.makeText(this, "1분 이상으로 맞춰주세요", Toast.LENGTH_SHORT).show()
++                } else {
++                    setDuration(total * 60_000L)
++                }
++            }
++            .setNegativeButton("취소", null)
++            .show()
++    }
++
++    private fun startTimer() {
 +        if (remainingMs <= 0) remainingMs = durationMs
-+        running = true
++        timerRunning = true
 +        startButton.text = "일시정지"
 +        statusText.text = "집중 중"
-+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        keepScreenOn(true)
 +
-+        timer = object : CountDownTimer(remainingMs, 250) {
++        countDown = object : CountDownTimer(remainingMs, 250) {
 +            override fun onTick(millisUntilFinished: Long) {
 +                remainingMs = millisUntilFinished
-+                updateTime()
++                if (mode == Mode.TIMER) timeText.text = format(remainingMs, false)
 +            }
 +
 +            override fun onFinish() {
 +                remainingMs = 0
-+                updateTime()
-+                finished()
++                timeText.text = format(0, false)
++                timerFinished()
 +            }
 +        }.start()
 +    }
 +
-+    private fun pause() {
-+        timer?.cancel()
-+        timer = null
-+        running = false
-+        startButton.text = "시작"
++    private fun pauseTimer() {
++        countDown?.cancel()
++        countDown = null
++        timerRunning = false
++        startButton.text = "계속"
 +        statusText.text = "일시정지"
-+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        keepScreenOn(false)
 +    }
 +
-+    private fun reset() {
-+        pause()
++    private fun resetTimer() {
++        countDown?.cancel()
++        countDown = null
++        timerRunning = false
 +        remainingMs = durationMs
++        startButton.text = "시작"
 +        statusText.text = "준비"
-+        updateTime()
++        timeText.text = format(remainingMs, false)
++        keepScreenOn(false)
 +    }
 +
-+    private fun finished() {
-+        timer = null
-+        running = false
++    private fun timerFinished() {
++        countDown = null
++        timerRunning = false
 +        startButton.text = "시작"
 +        statusText.text = "완료! 수고했어요"
-+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        keepScreenOn(false)
 +        addToday(durationMs / 60_000L)
++        vibrate()
++        remainingMs = durationMs
++    }
 +
++    // ---------------------------------------------------------------- stopwatch
++
++    private fun swElapsed(): Long {
++        return if (swRunning) swAccumulatedMs + (SystemClock.elapsedRealtime() - swStartedAt) else swAccumulatedMs
++    }
++
++    private fun startStopwatch() {
++        swStartedAt = SystemClock.elapsedRealtime()
++        swRunning = true
++        startButton.text = "일시정지"
++        statusText.text = "측정 중"
++        keepScreenOn(true)
++        handler.removeCallbacks(swTick)
++        handler.post(swTick)
++    }
++
++    private fun pauseStopwatch() {
++        swAccumulatedMs = swElapsed()
++        swRunning = false
++        handler.removeCallbacks(swTick)
++        startButton.text = "계속"
++        statusText.text = "일시정지"
++        timeText.text = format(swAccumulatedMs, true)
++        keepScreenOn(false)
++    }
++
++    private fun resetStopwatch() {
++        val elapsed = swElapsed()
++        swRunning = false
++        handler.removeCallbacks(swTick)
++        if (elapsed >= 60_000L) addToday(elapsed / 60_000L)
++        swAccumulatedMs = 0L
++        laps.clear()
++        updateLaps()
++        startButton.text = "시작"
++        statusText.text = "스톱워치"
++        timeText.text = format(0, true)
++        keepScreenOn(false)
++    }
++
++    private fun addLap() {
++        val elapsed = swElapsed()
++        if (elapsed <= 0L) return
++        laps.add(elapsed)
++        updateLaps()
++    }
++
++    private fun updateLaps() {
++        if (mode != Mode.STOPWATCH || laps.isEmpty()) {
++            lapsText.visibility = View.GONE
++            return
++        }
++        lapsText.visibility = View.VISIBLE
++        val lines = ArrayList<String>()
++        for (i in laps.indices.reversed()) {
++            val split = laps[i] - (if (i > 0) laps[i - 1] else 0L)
++            lines.add("랩 ${i + 1}   ${format(split, true)}   (${format(laps[i], true)})")
++            if (lines.size >= 5) break
++        }
++        lapsText.text = lines.joinToString("\n")
++    }
++
++    // ---------------------------------------------------------------- helpers
++
++    private fun format(ms: Long, tenths: Boolean): String {
++        val safe = if (ms < 0) 0 else ms
++        val totalSeconds = if (tenths) safe / 1000 else (safe + 999) / 1000
++        val hours = totalSeconds / 3600
++        val minutes = (totalSeconds % 3600) / 60
++        val seconds = totalSeconds % 60
++        val base = if (hours > 0) {
++            String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
++        } else {
++            String.format(Locale.US, "%02d:%02d", minutes, seconds)
++        }
++        return if (tenths) base + "." + ((safe % 1000) / 100) else base
++    }
++
++    private fun keepScreenOn(on: Boolean) {
++        if (on) {
++            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        } else {
++            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        }
++    }
++
++    private fun vibrate() {
 +        try {
 +            getSystemService(Vibrator::class.java)?.vibrate(
 +                VibrationEffect.createWaveform(longArrayOf(0, 400, 200, 400), -1)
@@ -196,16 +439,12 @@ index 0000000..aead007
 +        } catch (_: Exception) { }
 +    }
 +
-+    private fun updateTime() {
-+        val totalSeconds = (remainingMs + 999) / 1000
-+        timeText.text = String.format(Locale.US, "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
-+    }
-+
 +    private fun todayKey(): String {
 +        return "day_" + SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
 +    }
 +
 +    private fun addToday(minutes: Long) {
++        if (minutes <= 0) return
 +        val key = todayKey()
 +        prefs.edit().putLong(key, prefs.getLong(key, 0L) + minutes).apply()
 +        updateToday()
@@ -216,7 +455,8 @@ index 0000000..aead007
 +    }
 +
 +    override fun onDestroy() {
-+        timer?.cancel()
++        countDown?.cancel()
++        handler.removeCallbacks(swTick)
 +        super.onDestroy()
 +    }
 +}
@@ -288,10 +528,10 @@ index 0000000..fa970fd
 +</vector>
 diff --git a/app/src/main/res/layout/activity_study_timer.xml b/app/src/main/res/layout/activity_study_timer.xml
 new file mode 100644
-index 0000000..fe734e2
+index 0000000..d975606
 --- /dev/null
 +++ b/app/src/main/res/layout/activity_study_timer.xml
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,168 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
 +    android:layout_width="match_parent"
@@ -304,7 +544,7 @@ index 0000000..fe734e2
 +    <TextView
 +        android:layout_width="wrap_content"
 +        android:layout_height="wrap_content"
-+        android:layout_marginTop="32dp"
++        android:layout_marginTop="24dp"
 +        android:text="@string/app_name"
 +        android:textColor="@color/study_timer_sub"
 +        android:textSize="18sp" />
@@ -316,6 +556,29 @@ index 0000000..fe734e2
 +        android:layout_marginTop="4dp"
 +        android:textColor="@color/study_timer_sub"
 +        android:textSize="14sp" />
++
++    <LinearLayout
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="16dp"
++        android:orientation="horizontal">
++
++        <Button
++            android:id="@+id/modeTimer"
++            style="@style/Widget.MaterialComponents.Button.TextButton"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:text="타이머"
++            android:textSize="16sp" />
++
++        <Button
++            android:id="@+id/modeStopwatch"
++            style="@style/Widget.MaterialComponents.Button.TextButton"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:text="스톱워치"
++            android:textSize="16sp" />
++    </LinearLayout>
 +
 +    <Space
 +        android:layout_width="1dp"
@@ -330,16 +593,28 @@ index 0000000..fe734e2
 +        android:padding="12dp"
 +        android:text="25:00"
 +        android:textColor="@color/study_timer_text"
-+        android:textSize="84sp"
++        android:textSize="72sp"
 +        android:textStyle="bold" />
 +
 +    <TextView
 +        android:id="@+id/statusText"
 +        android:layout_width="wrap_content"
 +        android:layout_height="wrap_content"
-+        android:text="준비"
++        android:gravity="center"
 +        android:textColor="@color/study_timer_sub"
-+        android:textSize="16sp" />
++        android:textSize="15sp" />
++
++    <TextView
++        android:id="@+id/lapsText"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="16dp"
++        android:fontFamily="monospace"
++        android:gravity="center"
++        android:lineSpacingExtra="4dp"
++        android:textColor="@color/study_timer_sub"
++        android:textSize="14sp"
++        android:visibility="gone" />
 +
 +    <Space
 +        android:layout_width="1dp"
@@ -347,6 +622,7 @@ index 0000000..fe734e2
 +        android:layout_weight="1" />
 +
 +    <LinearLayout
++        android:id="@+id/presetRow"
 +        android:layout_width="match_parent"
 +        android:layout_height="wrap_content"
 +        android:orientation="horizontal">
@@ -356,7 +632,7 @@ index 0000000..fe734e2
 +            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
 +            android:layout_width="0dp"
 +            android:layout_height="wrap_content"
-+            android:layout_margin="4dp"
++            android:layout_margin="3dp"
 +            android:layout_weight="1"
 +            android:text="25분" />
 +
@@ -365,7 +641,7 @@ index 0000000..fe734e2
 +            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
 +            android:layout_width="0dp"
 +            android:layout_height="wrap_content"
-+            android:layout_margin="4dp"
++            android:layout_margin="3dp"
 +            android:layout_weight="1"
 +            android:text="50분" />
 +
@@ -374,16 +650,25 @@ index 0000000..fe734e2
 +            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
 +            android:layout_width="0dp"
 +            android:layout_height="wrap_content"
-+            android:layout_margin="4dp"
++            android:layout_margin="3dp"
 +            android:layout_weight="1"
 +            android:text="90분" />
++
++        <Button
++            android:id="@+id/presetCustom"
++            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_margin="3dp"
++            android:layout_weight="1"
++            android:text="직접" />
 +    </LinearLayout>
 +
 +    <LinearLayout
 +        android:layout_width="match_parent"
 +        android:layout_height="wrap_content"
 +        android:layout_marginTop="8dp"
-+        android:layout_marginBottom="24dp"
++        android:layout_marginBottom="16dp"
 +        android:orientation="horizontal">
 +
 +        <Button
@@ -394,6 +679,16 @@ index 0000000..fe734e2
 +            android:layout_margin="4dp"
 +            android:layout_weight="1"
 +            android:text="초기화" />
++
++        <Button
++            android:id="@+id/lapButton"
++            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
++            android:layout_width="0dp"
++            android:layout_height="64dp"
++            android:layout_margin="4dp"
++            android:layout_weight="1"
++            android:text="랩"
++            android:visibility="gone" />
 +
 +        <Button
 +            android:id="@+id/startButton"
