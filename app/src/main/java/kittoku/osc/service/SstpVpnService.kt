@@ -46,6 +46,8 @@ import java.util.Locale
 internal const val ACTION_VPN_CONNECT = "kittoku.osc.connect"
 internal const val ACTION_VPN_DISCONNECT = "kittoku.osc.disconnect"
 
+internal const val LAST_ERROR_KEY = "TIMER_LAST_ERROR"
+
 internal const val NOTIFICATION_ERROR_CHANNEL = "ERROR"
 internal const val NOTIFICATION_RECONNECT_CHANNEL = "RECONNECT"
 internal const val NOTIFICATION_DISCONNECT_CHANNEL = "DISCONNECT"
@@ -237,6 +239,8 @@ internal class SstpVpnService : VpnService() {
     }
 
     internal fun notifyError(message: String) {
+        val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        prefs.edit().putString(LAST_ERROR_KEY, "[$time] $message").apply()
         notifyMessage(message, NOTIFICATION_ERROR_ID, NOTIFICATION_ERROR_CHANNEL)
     }
 

@@ -1,6 +1,9 @@
 package kittoku.osc.timer
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.content.SharedPreferences
 import android.net.VpnService
 import android.os.Bundle
@@ -22,6 +25,7 @@ import kittoku.osc.preference.accessor.setStringPrefValue
 import kittoku.osc.preference.checkPreferences
 import kittoku.osc.service.ACTION_VPN_CONNECT
 import kittoku.osc.service.ACTION_VPN_DISCONNECT
+import kittoku.osc.service.LAST_ERROR_KEY
 import kittoku.osc.service.SstpVpnService
 
 /**
@@ -39,7 +43,7 @@ class SyncActivity : AppCompatActivity() {
     private lateinit var toggleButton: Button
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == OscPrefKey.ROOT_STATE.name || key == OscPrefKey.HOME_STATUS.name) {
+        if (key == OscPrefKey.ROOT_STATE.name || key == OscPrefKey.HOME_STATUS.name || key == LAST_ERROR_KEY) {
             runOnUiThread { refreshState() }
         }
     }
@@ -92,6 +96,12 @@ class SyncActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.backButton).setOnClickListener { finish() }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
     }
 
     override fun onResume() {
@@ -113,6 +123,8 @@ class SyncActivity : AppCompatActivity() {
         stateText.text = buildString {
             append(if (running) "동기화 켜짐" else "동기화 꺼짐")
             if (status.isNotEmpty()) append("\n").append(status)
+            val lastError = prefs.getString(LAST_ERROR_KEY, null)
+            if (!running && !lastError.isNullOrEmpty()) append("\n\n마지막 오류\n").append(lastError)
         }
         toggleButton.text = if (running) "동기화 끄기" else "동기화 켜기"
     }
@@ -149,6 +161,7 @@ class SyncActivity : AppCompatActivity() {
 
     private fun connect() {
         if (!save()) return
+        prefs.edit().remove(LAST_ERROR_KEY).apply()
 
         checkPreferences(prefs)?.also {
             Toast.makeText(this, it, Toast.LENGTH_LONG).show()

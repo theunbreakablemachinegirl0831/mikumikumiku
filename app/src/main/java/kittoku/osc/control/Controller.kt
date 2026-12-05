@@ -65,7 +65,8 @@ internal class Controller(internal val bridge: SharedBridge) {
             kill(isReconnectionEnabled) {
                 val header = "OSC: ERR_UNEXPECTED"
                 bridge.service.logWriter?.report(header + "\n" + throwable.stackTraceToString())
-                bridge.service.notifyError(header)
+                val detail = (throwable.message ?: throwable.javaClass.simpleName).take(300)
+                bridge.service.notifyError("$header (${throwable.javaClass.simpleName}: $detail)")
             }
         }
     }
