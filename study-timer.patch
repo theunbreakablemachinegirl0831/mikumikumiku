@@ -69,10 +69,10 @@ index a884d5b..c5dc7c2 100644
      }
 diff --git a/app/src/main/java/org/torproject/android/timer/Plant3DView.kt b/app/src/main/java/org/torproject/android/timer/Plant3DView.kt
 new file mode 100644
-index 0000000..e0b4fbd
+index 0000000..258446e
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/Plant3DView.kt
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,942 @@
 +package org.torproject.android.timer
 +
 +import android.annotation.SuppressLint
@@ -98,23 +98,41 @@ index 0000000..e0b4fbd
 +
 +/**
 + * A small software 3D renderer for a potted plant.
-+ * Geometry lives in world units (y up, pot bottom at y = 0), is rotated around the
-+ * vertical axis (auto spin or drag), tilted toward a camera looking slightly down,
-+ * projected with perspective, lit by one directional light and drawn back to front.
++ * Geometry is in world units (y up, pot bottom at y = 0), rotated around the vertical axis,
++ * tilted toward a camera looking slightly down, projected with perspective, lit by one
++ * directional light and drawn back to front.
++ *
++ * Species: 4 leaf shapes x 4 stem shapes, a green leaf color, height from focus minutes,
++ * and one of 10 blooms (6 flowers, 4 fruits) when a session was finished.
 + */
 +class Plant3DView(context: Context) : View(context) {
 +
-+    /** Growth from 0 (seed) to 1 (flowering). */
++    /** Growth from 0 (seed) to 1 (fully grown). */
 +    var progress = 0f
 +    var withered = false
 +        set(v) {
 +            if (v && !field) witherStart = time
 +            field = v
 +        }
++    var burned = false
++        set(v) {
++            if (v && !field) burnStart = time
++            field = v
++        }
 +    var animateGrowth = true
 +
-+    /** When the plant started withering (internal clock); the change plays over a few seconds. */
++    /** Thumbnail mode: draws once at a fixed angle, final wither/burn state, no touch. */
++    var staticView = false
++    var fixedYaw = 0.6f
++
++    var leafShape = 0
++    var stemShape = 0
++    var leafColor = 0xFF66BB6A.toInt()
++    var bloom = -1
++    var focusMinutes = 25
++
 +    private var witherStart = 0f
++    private var burnStart = 0f
 +
 +    private val d = resources.displayMetrics.density
 +    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -170,8 +188,10 @@ index 0000000..e0b4fbd
 +    private val segments = 36
 +
 +    private class Op(val depth: Float, val draw: () -> Unit)
++    private class V(var x: Float, var y: Float, var z: Float)
 +
 +    private val out = FloatArray(2)
++    private lateinit var cv: Canvas
 +
 +    // ------------------------------------------------------------------ math
 +
@@ -189,7 +209,8 @@ index 0000000..e0b4fbd
 +        return z2
 +    }
 +
-+    /** Lambert shade for a world-space normal, 0..1 (two sided when [twoSided]). */
++    private fun scaleAt(depth: Float): Float = focal / (camDist + depth) * unit
++
 +    private fun shade(nx: Float, ny: Float, nz: Float, twoSided: Boolean): Float {
 +        val cy = cos(yaw)
 +        val sy = sin(yaw)
@@ -202,7 +223,6 @@ index 0000000..e0b4fbd
 +        return (0.32f + 0.68f * max(0f, dot)).coerceIn(0f, 1f)
 +    }
 +
-+    /** Whether a world-space normal faces the camera. */
 +    private fun facesCamera(nx: Float, ny: Float, nz: Float): Boolean {
 +        val cy = cos(yaw)
 +        val sy = sin(yaw)
@@ -224,10 +244,15 @@ index 0000000..e0b4fbd
 +        return 1f - (1f - x).pow(2)
 +    }
 +
++    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
++
++    private fun fullStemHeight(): Float = (0.45f + 0.042f * focusMinutes).coerceIn(0.7f, 3.4f)
++
 +    // ------------------------------------------------------------------ input
 +
 +    @SuppressLint("ClickableViewAccessibility")
 +    override fun onTouchEvent(event: MotionEvent): Boolean {
++        if (staticView) return false
 +        when (event.actionMasked) {
 +            MotionEvent.ACTION_DOWN -> {
 +                parent?.requestDisallowInterceptTouchEvent(true)
@@ -239,11 +264,9 @@ index 0000000..e0b4fbd
 +            }
 +            MotionEvent.ACTION_MOVE -> {
 +                val now = SystemClock.uptimeMillis()
-+                val dx = event.x - lastTouchX
-+                val delta = dx / max(1, width) * 3.6f
++                val delta = (event.x - lastTouchX) / max(1, width) * 3.6f
 +                yaw += delta
-+                val dt = max(1L, now - lastTouchTime) / 1000f
-+                spinVelocity = delta / dt
++                spinVelocity = delta / (max(1L, now - lastTouchTime) / 1000f)
 +                lastTouchX = event.x
 +                lastTouchTime = now
 +                invalidate()
@@ -264,27 +287,33 @@ index 0000000..e0b4fbd
 +
 +    override fun onDraw(canvas: Canvas) {
 +        super.onDraw(canvas)
-+        val now = SystemClock.uptimeMillis()
-+        val dt = if (lastFrame == 0L) 0f else min(0.05f, (now - lastFrame) / 1000f)
-+        lastFrame = now
-+        time += dt
-+
-+        if (!dragging) {
-+            if (abs(spinVelocity) > 0.05f) {
-+                yaw += spinVelocity * dt
-+                spinVelocity *= (1f - 2.5f * dt).coerceIn(0f, 1f)
-+            } else if (now > resumeAutoAt) {
-+                yaw += 0.22f * dt
++        cv = canvas
++        if (staticView) {
++            yaw = fixedYaw
++            time = 100f
++            witherStart = 0f
++            burnStart = 0f
++        } else {
++            val now = SystemClock.uptimeMillis()
++            val dt = if (lastFrame == 0L) 0f else min(0.05f, (now - lastFrame) / 1000f)
++            lastFrame = now
++            time += dt
++            if (!dragging) {
++                if (abs(spinVelocity) > 0.05f) {
++                    yaw += spinVelocity * dt
++                    spinVelocity *= (1f - 2.5f * dt).coerceIn(0f, 1f)
++                } else if (now > resumeAutoAt) {
++                    yaw += 0.22f * dt
++                }
 +            }
 +        }
 +
-+        val totalH = 4.0f
++        val totalH = 1.25f + fullStemHeight() + 0.75f
 +        unit = min(width * 0.5f, height / totalH)
 +        originX = width / 2f
-+        originY = height * 0.9f
++        originY = height * 0.93f
 +
 +        drawShadow(canvas)
-+
 +        val behind = ArrayList<Op>()
 +        val front = ArrayList<Op>()
 +        buildPlant(behind, front)
@@ -296,13 +325,10 @@ index 0000000..e0b4fbd
 +        front.sortByDescending { it.depth }
 +        for (op in front) op.draw()
 +
-+        if (isShown) postInvalidateOnAnimation()
++        if (!staticView && isShown) postInvalidateOnAnimation()
 +    }
 +
-+    private lateinit var cv: Canvas
-+
 +    private fun drawShadow(canvas: Canvas) {
-+        cv = canvas
 +        project(0f, 0f, 0f)
 +        val cx = out[0]
 +        val cy = out[1]
@@ -332,9 +358,11 @@ index 0000000..e0b4fbd
 +    private val potDark = 0xFF5D2E19.toInt()
 +    private val potLight = 0xFFE9A27A.toInt()
 +
++    private fun potColor(s: Float): Int =
++        if (s > 0.7f) mix(potBase, potLight, (s - 0.7f) / 0.3f) else mix(potDark, potBase, s / 0.7f)
++
 +    private fun drawPotInside(canvas: Canvas) {
 +        val innerR = potTopR - wallIn
-+        // Inner back wall (seen through the opening, above the soil)
 +        for (i in 0 until segments) {
 +            val a0 = i * 2f * PI.toFloat() / segments
 +            val a1 = (i + 1) * 2f * PI.toFloat() / segments
@@ -351,7 +379,6 @@ index 0000000..e0b4fbd
 +            fill.color = mix(potDark, potBase, shade(nx, 0f, nz, false) * 0.7f)
 +            canvas.drawPath(p, fill)
 +        }
-+        // Soil
 +        val soil = ringPath(innerR, soilY)
 +        project(0f, soilY, 0f)
 +        val cx = out[0]
@@ -361,7 +388,6 @@ index 0000000..e0b4fbd
 +        fill.shader = RadialGradient(cx, cy - r * 0.15f, r * 1.1f, 0xFF6B4A33.toInt(), 0xFF3B2618.toInt(), Shader.TileMode.CLAMP)
 +        canvas.drawPath(soil, fill)
 +        fill.shader = null
-+        // a few pebbles for texture
 +        val pebbles = floatArrayOf(0.35f, 1.1f, 0.6f, 2.7f, 0.5f, 4.2f, 0.75f, 5.3f, 0.2f, 3.6f)
 +        fill.color = 0xFF7A5A43.toInt()
 +        var i = 0
@@ -376,7 +402,6 @@ index 0000000..e0b4fbd
 +
 +    private fun drawPotOutside(canvas: Canvas) {
 +        val slopeNy = (potBottomR - potTopR) / potH
-+        // Body
 +        for (i in 0 until segments) {
 +            val a0 = i * 2f * PI.toFloat() / segments
 +            val a1 = (i + 1) * 2f * PI.toFloat() / segments
@@ -394,14 +419,13 @@ index 0000000..e0b4fbd
 +            project(rTop * cos(a1), topY, rTop * sin(a1)); p.lineTo(out[0], out[1])
 +            project(rTop * cos(a0), topY, rTop * sin(a0)); p.lineTo(out[0], out[1])
 +            p.close()
-+            val s = shade(nx, ny, nz, false)
-+            fill.color = if (s > 0.7f) mix(potBase, potLight, (s - 0.7f) / 0.3f) else mix(potDark, potBase, s / 0.7f)
++            fill.color = potColor(shade(nx, ny, nz, false))
 +            canvas.drawPath(p, fill)
++            stroke.shader = null
 +            stroke.strokeWidth = 1f
 +            stroke.color = fill.color
 +            canvas.drawPath(p, stroke)
 +        }
-+        // Lip
 +        val lipR = potTopR + lipOut
 +        for (i in 0 until segments) {
 +            val a0 = i * 2f * PI.toFloat() / segments
@@ -416,18 +440,14 @@ index 0000000..e0b4fbd
 +            project(lipR * cos(a1), potH, lipR * sin(a1)); p.lineTo(out[0], out[1])
 +            project(lipR * cos(a0), potH, lipR * sin(a0)); p.lineTo(out[0], out[1])
 +            p.close()
-+            val s = shade(nx, 0f, nz, false)
-+            fill.color = if (s > 0.7f) mix(potBase, potLight, (s - 0.7f) / 0.3f) else mix(potDark, potBase, s / 0.7f)
++            fill.color = potColor(shade(nx, 0f, nz, false))
 +            canvas.drawPath(p, fill)
 +            stroke.strokeWidth = 1f
 +            stroke.color = fill.color
 +            canvas.drawPath(p, stroke)
 +        }
-+        // Rim top surface (annulus)
-+        val outer = ringPath(lipR, potH)
-+        val inner = ringPath(potTopR - wallIn, potH)
-+        val ring = Path(outer)
-+        ring.addPath(inner)
++        val ring = Path(ringPath(lipR, potH))
++        ring.addPath(ringPath(potTopR - wallIn, potH))
 +        ring.fillType = Path.FillType.EVEN_ODD
 +        fill.color = mix(potBase, potLight, shade(0f, 1f, 0f, false) - 0.35f)
 +        canvas.drawPath(ring, fill)
@@ -435,29 +455,47 @@ index 0000000..e0b4fbd
 +
 +    // ------------------------------------------------------------------ plant
 +
-+    private class V(var x: Float, var y: Float, var z: Float)
-+
++    /** Stem centerline for parameter t (0 at soil, 1 at the top) in one of 4 shapes. */
 +    private fun stemPoint(t: Float, height: Float, bend: Float, sway: Float): V {
 +        val y = soilY + height * t
-+        val x = bend * t * t + sway * t * t + 0.06f * sin(t * PI.toFloat()) * height * 0.3f
-+        val z = 0.04f * sin(t * 2.2f) * height * 0.3f
++        var x: Float
++        var z = 0f
++        when (stemShape) {
++            1 -> { // zigzag between leaf nodes
++                val k = t * 7f
++                val frac = k - k.toInt()
++                val tri = if (k.toInt() % 2 == 0) frac else 1f - frac
++                x = (tri * 2f - 1f) * 0.08f * min(1f, t * 4f)
++            }
++            2 -> { // twisting spiral
++                x = 0.14f * t * sin(t * 12f)
++                z = 0.14f * t * (cos(t * 12f) - 1f) * 0.6f
++            }
++            3 -> { // arching to one side
++                x = 0.38f * t * t * min(1.4f, height * 0.6f)
++                z = -0.08f * t * t
++            }
++            else -> { // straight with a gentle curve
++                x = 0.06f * sin(t * PI.toFloat()) * height * 0.3f
++                z = 0.04f * sin(t * 2.2f) * height * 0.3f
++            }
++        }
++        x += bend * t * t + sway * t * t
 +        return V(x, y, z)
 +    }
 +
-+    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
-+
 +    private fun buildPlant(behind: ArrayList<Op>, front: ArrayList<Op>) {
 +        val p = progress.coerceIn(0f, 1f)
-+        // 0 = healthy, 1 = fully withered; animates from the moment it started withering
-+        val w = if (withered) ((time - witherStart) / 2.4f).coerceIn(0f, 1f) else 0f
++        val w = if (withered) (if (staticView) 1f else ((time - witherStart) / 2.4f).coerceIn(0f, 1f)) else 0f
++        val burnElapsed = if (burned) (if (staticView) 10f else time - burnStart) else 0f
++        val b = if (burned) (burnElapsed / 2.6f).coerceIn(0f, 1f) else 0f
 +        val rimY = potH
 +
 +        fun add(depth: Float, minY: Float, draw: () -> Unit) {
 +            if (depth > 0.15f && minY < rimY + 0.05f) behind.add(Op(depth, draw)) else front.add(Op(depth, draw))
 +        }
 +
-+        if (p <= 0.001f && !withered) {
-+            // Seed resting on the soil
++        if (p <= 0.001f && !withered && !burned) {
 +            val z = project(0f, soilY + 0.04f, 0f)
 +            val sx = out[0]
 +            val sy = out[1]
@@ -472,33 +510,41 @@ index 0000000..e0b4fbd
 +            return
 +        }
 +
-+        // A withered plant keeps the size it had reached (even a tiny sprout)
-+        val grown = if (withered) max(p, 0.07f) else p
-+        val height = 0.3f + 1.75f * ease(grown)
-+        val sway = if (withered || !animateGrowth) 0f else 0.06f * sin(time * 1.4f)
++        val grown = if (withered || burned) max(p, 0.07f) else p
++        val height = (0.25f + (fullStemHeight() - 0.25f) * ease(grown)) * lerp(1f, 0.62f, b)
++        val sway = if (withered || burned || !animateGrowth || staticView) 0f else 0.06f * sin(time * 1.4f)
 +        val bend = 0.9f * w * (0.4f + 0.6f * grown)
 +
-+        val stemGreen = mix(0xFF3E8E41.toInt(), 0xFF7D6A55.toInt(), w)
-+        val stemLight = mix(0xFF7CC47F.toInt(), 0xFFA48E74.toInt(), w)
-+        val leafDark = mix(0xFF1F6B2E.toInt(), 0xFF6D5A45.toInt(), w)
-+        val leafLight = mix(0xFF8BD67A.toInt(), 0xFFB89B72.toInt(), w)
++        val charred = 0xFF2E2A27.toInt()
++        val brownDark = 0xFF6D5A45.toInt()
++        val brownLight = 0xFFB89B72.toInt()
++        val healthyLight = leafColor
++        val healthyDark = mix(leafColor, Color.BLACK, 0.55f)
++        val leafLight = mix(mix(healthyLight, brownLight, w), charred, b)
++        val leafDark = mix(mix(healthyDark, brownDark, w), Color.BLACK, b)
++        val stemGreen = mix(mix(mix(healthyDark, 0xFF3E8E41.toInt(), 0.4f), 0xFF7D6A55.toInt(), w), charred, b)
++        val stemLight = mix(mix(mix(healthyLight, 0xFF7CC47F.toInt(), 0.3f), 0xFFA48E74.toInt(), w), 0xFF4A4440.toInt(), b)
 +
-+        // Stem as short segments so leaves can sit in front of or behind it
-+        val stemSteps = 14
++        val flamePoints = ArrayList<V>()
++
++        // Stem
++        val stemSteps = 16
 +        val stemTopT = lerp(1f, 0.85f, w)
++        val stemThin = if (stemShape == 2) 0.7f else 1f
 +        for (i in 0 until stemSteps) {
 +            val t0 = i / stemSteps.toFloat() * stemTopT
 +            val t1 = (i + 1) / stemSteps.toFloat() * stemTopT
 +            val a = stemPoint(t0, height, bend, sway)
-+            val b = stemPoint(t1, height, bend, sway)
++            val bb = stemPoint(t1, height, bend, sway)
 +            val za = project(a.x, a.y, a.z)
 +            val ax = out[0]
 +            val ay = out[1]
-+            val zb = project(b.x, b.y, b.z)
++            val zb = project(bb.x, bb.y, bb.z)
 +            val bx = out[0]
 +            val by = out[1]
-+            val sw = unit * (0.085f - 0.045f * t0) * lerp(1f, 0.8f, w)
-+            add((za + zb) / 2f, min(a.y, b.y)) {
++            val sw = unit * (0.085f - 0.045f * t0) * stemThin * lerp(1f, 0.8f, max(w, b))
++            if (i % 4 == 1) flamePoints.add(a)
++            add((za + zb) / 2f, min(a.y, bb.y)) {
 +                stroke.shader = null
 +                stroke.strokeWidth = sw
 +                stroke.color = stemGreen
@@ -509,79 +555,54 @@ index 0000000..e0b4fbd
 +            }
 +        }
 +
-+        // Leaves in opposite pairs, each pair turned 90 degrees from the one below.
-+        // The leaves that existed at this growth stage are the ones that wither.
-+        val nodes = 7
++        // Leaves: opposite pairs, more nodes on taller plants
++        val nodes = (4 + (fullStemHeight() * 2.2f).toInt()).coerceIn(5, 10)
 +        for (j in 0 until nodes) {
-+            val appear = 0.03f + 0.11f * j
++            val appear = 0.03f + 0.8f * j / nodes
 +            val scale = ((grown - appear) / 0.16f).coerceIn(0f, 1f)
 +            if (scale <= 0f) continue
-+            val f = 0.14f + 0.12f * j
++            val f = 0.12f + 0.8f * j / nodes
 +            val t = (f / 0.92f).coerceAtMost(0.95f) * stemTopT
 +            val base = stemPoint(t, height, bend, sway)
 +            for (k in 0..1) {
-+                // Lowest leaves drop first as the plant withers
 +                val dropOrder = (j * 2 + k) / (nodes * 2f)
 +                if (w > 0.75f && dropOrder < (w - 0.75f) * 2.4f) continue
++                if (b > 0.45f && dropOrder < (b - 0.45f) * 2.2f + 0.05f) continue
 +                val az = j * 1.5708f + k * PI.toFloat() + 0.4f + j * 0.25f
 +                val aliveEl = 0.32f + 0.3f * f
 +                val deadEl = -0.6f - 0.12f * ((j + k) % 3)
-+                val length = (1.0f - 0.42f * f) * ease(scale) * lerp(1f, 0.85f, w)
-+                addLeaf(add = ::add, bx = base.x, by = base.y, bz = base.z, az = az, el = lerp(aliveEl, deadEl, w),
-+                    length = length, width = length * lerp(0.42f, 0.3f, w), droop = lerp(0.34f, 0.25f, w),
-+                    dark = leafDark, light = leafLight,
-+                    flutter = if (withered) 0f else 0.05f * sin(time * 2.1f + j + k * 1.7f))
++                val length = (1.0f - 0.42f * f) * ease(scale) * lerp(1f, 0.85f, w) * lerp(1f, 0.6f, b)
++                if (k == 0 && j % 2 == 0) flamePoints.add(base)
++                addLeaf(
++                    add = ::add, bx = base.x, by = base.y, bz = base.z, az = az,
++                    el = lerp(aliveEl, deadEl, max(w, b * 0.8f)), length = length, shape = leafShape,
++                    droop = lerp(0.34f, 0.25f, w), dark = leafDark, light = leafLight,
++                    flutter = if (withered || burned || staticView) 0f else 0.05f * sin(time * 2.1f + j + k * 1.7f)
++                )
 +            }
 +        }
 +
-+        // Bud and flower (a withered flower hangs its head and turns brown)
-+        if (grown > 0.82f) {
-+            val top = stemPoint(stemTopT, height, bend, sway)
-+            val bloom = ((grown - 0.82f) / 0.18f).coerceIn(0f, 1f)
-+            if (bloom < 1f) {
++        val top = stemPoint(stemTopT, height, bend, sway)
++
++        // Bud (still growing) or the bloom (finished session)
++        if (!withered && !burned) {
++            if (bloom >= 0) {
++                addBloom(::add, top, height)
++            } else if (grown > 0.8f) {
++                val bud = ((grown - 0.8f) / 0.2f).coerceIn(0f, 1f)
 +                val z = project(top.x, top.y + 0.05f, top.z)
 +                val sx = out[0]
 +                val sy = out[1]
-+                val r = unit * (0.07f + 0.06f * bloom)
-+                val c1 = mix(0xFFFFC1A8.toInt(), 0xFFB89B72.toInt(), w)
-+                val c2 = mix(0xFFD6604D.toInt(), 0xFF6D5A45.toInt(), w)
++                val r = unit * (0.05f + 0.06f * bud) * scaleAt(z) / unit
 +                add(z - 0.01f, top.y) {
-+                    fill.shader = RadialGradient(sx - r * 0.3f, sy - r * 0.4f, r * 1.4f, c1, c2, Shader.TileMode.CLAMP)
++                    fill.shader = RadialGradient(sx - r * 0.3f, sy - r * 0.4f, r * 1.4f, mix(leafColor, Color.WHITE, 0.35f), mix(leafColor, Color.BLACK, 0.3f), Shader.TileMode.CLAMP)
 +                    cv.drawCircle(sx, sy, r, fill)
-+                    fill.shader = null
-+                }
-+            } else {
-+                val petals = 10
-+                val petalDark = mix(0xFFD65A6F.toInt(), 0xFF7A5C48.toInt(), w)
-+                val petalLight = mix(0xFFFFC7D1.toInt(), 0xFFC4A584.toInt(), w)
-+                for (k in 0 until petals) {
-+                    if (w > 0.6f && k % 3 == 0) continue
-+                    val layer = k % 2
-+                    val az = k * (2f * PI.toFloat() / petals) + layer * 0.3f + (if (withered) 0f else time * 0.05f)
-+                    val el = lerp(if (layer == 0) 0.35f else 0.75f, -0.9f, w)
-+                    addLeaf(add = ::add, bx = top.x, by = top.y + 0.02f, bz = top.z, az = az,
-+                        el = el, length = (if (layer == 0) 0.5f else 0.38f) * lerp(1f, 0.75f, w),
-+                        width = 0.22f, droop = 0.15f, dark = petalDark, light = petalLight,
-+                        flutter = 0f, petal = true)
-+                }
-+                val z = project(top.x, top.y + 0.08f, top.z)
-+                val sx = out[0]
-+                val sy = out[1]
-+                val r = unit * 0.11f
-+                val c1 = mix(0xFFFFF59D.toInt(), 0xFFA1887F.toInt(), w)
-+                val c2 = mix(0xFFF9A825.toInt(), 0xFF5D4037.toInt(), w)
-+                add(z - 0.2f, top.y) {
-+                    fill.shader = RadialGradient(sx - r * 0.3f, sy - r * 0.3f, r * 1.3f, c1, c2, Shader.TileMode.CLAMP)
-+                    cv.save()
-+                    cv.scale(1f, 0.75f, sx, sy)
-+                    cv.drawCircle(sx, sy, r, fill)
-+                    cv.restore()
 +                    fill.shader = null
 +                }
 +            }
 +        }
 +
-+        // Fallen leaves and petals pile up on the soil as it withers
++        // Fallen leaves as it withers
 +        if (w > 0.5f) {
 +            val pile = floatArrayOf(0.5f, 0.8f, 0.55f, 3.1f, 0.4f, 4.9f, 0.65f, 2.0f, 0.3f, 5.8f)
 +            val count = ((w - 0.5f) * 2f * (pile.size / 2) * (0.4f + 0.6f * grown)).toInt().coerceAtMost(pile.size / 2)
@@ -591,9 +612,9 @@ index 0000000..e0b4fbd
 +                val z = project(r * cos(a), soilY + 0.01f, r * sin(a))
 +                val sx = out[0]
 +                val sy = out[1]
-+                val color = if (j % 3 == 2 && grown > 0.9f) 0xFF9C6B5A.toInt() else 0xFF8D6E4F.toInt()
 +                add(z + 0.05f, soilY) {
-+                    fill.color = color
++                    fill.shader = null
++                    fill.color = 0xFF8D6E4F.toInt()
 +                    cv.save()
 +                    cv.rotate(a * 40f, sx, sy)
 +                    cv.drawOval(sx - unit * 0.12f, sy - unit * 0.035f, sx + unit * 0.12f, sy + unit * 0.035f, fill)
@@ -601,39 +622,349 @@ index 0000000..e0b4fbd
 +                }
 +            }
 +        }
++
++        if (burned) addFire(::add, flamePoints, burnElapsed, b, grown)
++    }
++
++    // ------------------------------------------------------------------ fire
++
++    private fun addFire(add: (Float, Float, () -> Unit) -> Unit, points: List<V>, elapsed: Float, b: Float, grown: Float) {
++        // Ash heap grows on the soil
++        if (b > 0.3f) {
++            val z = project(0.05f, soilY + 0.02f, 0.05f)
++            val sx = out[0]
++            val sy = out[1]
++            val r = unit * (0.18f + 0.22f * grown) * ((b - 0.3f) / 0.7f)
++            add(z + 0.1f, soilY) {
++                fill.shader = RadialGradient(sx, sy - r * 0.2f, r * 1.2f, 0xFF9E9E9E.toInt(), 0xFF424242.toInt(), Shader.TileMode.CLAMP)
++                cv.save()
++                cv.scale(1f, 0.45f, sx, sy)
++                cv.drawCircle(sx, sy, r, fill)
++                cv.restore()
++                fill.shader = null
++            }
++        }
++        if (staticView) return
++
++        // Flames for the first few seconds, then a few glowing embers
++        val intensity = if (elapsed < 2.4f) 1f else (1f - (elapsed - 2.4f) / 1.2f).coerceIn(0f, 1f)
++        for ((i, p) in points.withIndex()) {
++            val z = project(p.x, p.y, p.z)
++            val sx = out[0]
++            val sy = out[1]
++            val s = scaleAt(z)
++            if (intensity > 0f) {
++                val flick = 0.75f + 0.25f * sin(time * 13f + i * 1.9f) + 0.15f * sin(time * 7.3f + i)
++                val h = s * (0.28f + 0.12f * (i % 3)) * flick * intensity
++                val wd = s * 0.11f * intensity
++                add(z - 0.4f, p.y) {
++                    val path = Path()
++                    path.moveTo(sx - wd, sy)
++                    path.quadTo(sx - wd * 1.1f, sy - h * 0.55f, sx + wd * 0.2f * sin(time * 9f + i), sy - h)
++                    path.quadTo(sx + wd * 1.1f, sy - h * 0.55f, sx + wd, sy)
++                    path.close()
++                    fill.shader = LinearGradient(sx, sy, sx, sy - h, intArrayOf(0xFFFFF59D.toInt(), 0xFFFF9800.toInt(), 0x00E53935), null, Shader.TileMode.CLAMP)
++                    cv.drawPath(path, fill)
++                    fill.shader = null
++                }
++            } else if (i % 2 == 0) {
++                val glow = 0.5f + 0.5f * sin(time * 4f + i * 2.3f)
++                val r = s * 0.035f
++                add(z - 0.1f, p.y) {
++                    fill.shader = null
++                    fill.color = mix(0xFF5D1A00.toInt(), 0xFFFF7043.toInt(), glow)
++                    cv.drawCircle(sx, sy, r, fill)
++                }
++            }
++        }
++    }
++
++    // ------------------------------------------------------------------ blooms
++
++    private fun sphere(add: (Float, Float, () -> Unit) -> Unit, x: Float, y: Float, z: Float, r: Float, light: Int, dark: Int, bias: Float = 0f) {
++        val depth = project(x, y, z)
++        val sx = out[0]
++        val sy = out[1]
++        val rr = r * scaleAt(depth)
++        add(depth + bias, y - r) {
++            fill.shader = RadialGradient(sx - rr * 0.35f, sy - rr * 0.4f, rr * 1.35f, light, dark, Shader.TileMode.CLAMP)
++            cv.drawCircle(sx, sy, rr, fill)
++            fill.shader = null
++        }
++    }
++
++    private fun petals(add: (Float, Float, () -> Unit) -> Unit, top: V, count: Int, el: Float, length: Float,
++                       widthMul: Float, dark: Int, light: Int, offset: Float = 0f) {
++        for (k in 0 until count) {
++            val az = offset + k * (2f * PI.toFloat() / count) + (if (staticView) 0f else time * 0.05f)
++            addLeaf(add = add, bx = top.x, by = top.y + 0.02f, bz = top.z, az = az, el = el,
++                length = length, shape = -1, droop = 0.12f, dark = dark, light = light,
++                flutter = 0f, widthMul = widthMul)
++        }
++    }
++
++    private fun addBloom(add: (Float, Float, () -> Unit) -> Unit, top: V, height: Float) {
++        when (bloom) {
++            0 -> { // daisy
++                petals(add, top, 14, 0.22f, 0.42f, 0.28f, 0xFFE0E0E0.toInt(), Color.WHITE)
++                sphere(add, top.x, top.y + 0.06f, top.z, 0.1f, 0xFFFFF176.toInt(), 0xFFF9A825.toInt(), -0.15f)
++            }
++            1 -> { // tulip: a closed cup
++                petals(add, top, 3, 1.15f, 0.48f, 0.7f, 0xFFB71C1C.toInt(), 0xFFFF8A80.toInt())
++                petals(add, top, 3, 1.28f, 0.5f, 0.7f, 0xFFC62828.toInt(), 0xFFFFAB91.toInt(), PI.toFloat() / 3f)
++            }
++            2 -> { // sunflower
++                petals(add, top, 18, 0.12f, 0.5f, 0.26f, 0xFFF9A825.toInt(), 0xFFFFF176.toInt())
++                sphere(add, top.x, top.y + 0.05f, top.z, 0.2f, 0xFF8D6E63.toInt(), 0xFF3E2723.toInt(), -0.2f)
++            }
++            3 -> { // cherry blossom
++                petals(add, top, 5, 0.45f, 0.32f, 0.75f, 0xFFF48FB1.toInt(), 0xFFFCE4EC.toInt())
++                sphere(add, top.x, top.y + 0.06f, top.z, 0.05f, 0xFFFFEB3B.toInt(), 0xFFE91E63.toInt(), -0.1f)
++            }
++            4 -> { // lavender spike along the top of the stem
++                for (i in 0 until 18) {
++                    val t = 0.7f + 0.3f * i / 17f
++                    val sp = stemPoint(t, height, 0f, 0f)
++                    val a = i * 2.4f
++                    sphere(add, sp.x + 0.06f * cos(a), sp.y + 0.12f, sp.z + 0.06f * sin(a), 0.05f, 0xFFB39DDB.toInt(), 0xFF5E35B1.toInt())
++                }
++            }
++            5 -> { // hydrangea dome
++                for (i in 0 until 24) {
++                    val phi = i * 2.39996f
++                    val v = (i + 0.5f) / 24f
++                    val cosT = 1f - v
++                    val sinT = sqrt(max(0f, 1f - cosT * cosT))
++                    val r = 0.26f
++                    val light = if (i % 3 == 0) 0xFFCE93D8.toInt() else 0xFF9FA8DA.toInt()
++                    val dark = if (i % 3 == 0) 0xFF7B1FA2.toInt() else 0xFF3949AB.toInt()
++                    sphere(add, top.x + r * sinT * cos(phi), top.y + 0.1f + r * cosT, top.z + r * sinT * sin(phi), 0.075f, light, dark)
++                }
++            }
++            6 -> { // cherries on thin stems
++                val tips = listOf(V(top.x + 0.18f, top.y - 0.28f, top.z + 0.05f), V(top.x - 0.14f, top.y - 0.33f, top.z - 0.08f))
++                for (c in tips) {
++                    val z0 = project(top.x, top.y, top.z)
++                    val ax = out[0]
++                    val ay = out[1]
++                    project(c.x, c.y, c.z)
++                    val bx = out[0]
++                    val by = out[1]
++                    add(z0, c.y) {
++                        stroke.shader = null
++                        stroke.strokeWidth = unit * 0.018f
++                        stroke.color = 0xFF33691E.toInt()
++                        val path = Path()
++                        path.moveTo(ax, ay)
++                        path.quadTo((ax + bx) / 2f, ay - unit * 0.08f, bx, by)
++                        cv.drawPath(path, stroke)
++                    }
++                    sphere(add, c.x, c.y, c.z, 0.09f, 0xFFFF8A80.toInt(), 0xFFB71C1C.toInt(), -0.05f)
++                }
++            }
++            7 -> { // blueberry cluster
++                val offs = floatArrayOf(0f, -0.05f, 0f, 0.1f, -0.1f, 0.05f, -0.09f, -0.12f, -0.04f, 0.04f, -0.15f, -0.1f, -0.03f, 0.0f, 0.1f, 0.08f, 0.02f, -0.06f)
++                var i = 0
++                while (i < offs.size) {
++                    sphere(add, top.x + offs[i], top.y + offs[i + 1], top.z + offs[i + 2], 0.07f, 0xFF9FA8DA.toInt(), 0xFF1A237E.toInt())
++                    i += 3
++                }
++            }
++            8 -> addDice(add, top)
++            9 -> addSaturn(add, top)
++        }
++    }
++
++    /** Absurd fruit #1: a die growing on the stem. */
++    private fun addDice(add: (Float, Float, () -> Unit) -> Unit, top: V) {
++        val h = 0.16f
++        val cx = top.x
++        val cy = top.y + 0.2f
++        val cz = top.z
++        val spin = if (staticView) 0.5f else time * 0.6f
++        val ca = cos(spin)
++        val sa = sin(spin)
++        val tilt = 0.35f
++        val ct = cos(tilt)
++        val st = sin(tilt)
++        // rotate local vector (spin around y, then tilt around x)
++        fun rot(x: Float, y: Float, z: Float): V {
++            val x1 = x * ca - z * sa
++            val z1 = x * sa + z * ca
++            val y2 = y * ct - z1 * st
++            val z2 = y * st + z1 * ct
++            return V(x1, y2, z2)
++        }
++        // faces: normal, u axis, v axis, pip count (opposite faces add to 7)
++        val faces = listOf(
++            Triple(V(1f, 0f, 0f), V(0f, 0f, 1f), V(0f, 1f, 0f)) to 1,
++            Triple(V(-1f, 0f, 0f), V(0f, 0f, -1f), V(0f, 1f, 0f)) to 6,
++            Triple(V(0f, 1f, 0f), V(1f, 0f, 0f), V(0f, 0f, 1f)) to 2,
++            Triple(V(0f, -1f, 0f), V(1f, 0f, 0f), V(0f, 0f, -1f)) to 5,
++            Triple(V(0f, 0f, 1f), V(-1f, 0f, 0f), V(0f, 1f, 0f)) to 3,
++            Triple(V(0f, 0f, -1f), V(1f, 0f, 0f), V(0f, 1f, 0f)) to 4
++        )
++        val pipLayouts = mapOf(
++            1 to listOf(0f to 0f),
++            2 to listOf(-0.25f to -0.25f, 0.25f to 0.25f),
++            3 to listOf(-0.25f to -0.25f, 0f to 0f, 0.25f to 0.25f),
++            4 to listOf(-0.25f to -0.25f, 0.25f to -0.25f, -0.25f to 0.25f, 0.25f to 0.25f),
++            5 to listOf(-0.25f to -0.25f, 0.25f to -0.25f, 0f to 0f, -0.25f to 0.25f, 0.25f to 0.25f),
++            6 to listOf(-0.25f to -0.27f, 0.25f to -0.27f, -0.25f to 0f, 0.25f to 0f, -0.25f to 0.27f, 0.25f to 0.27f)
++        )
++        for ((axes, pips) in faces) {
++            val n = rot(axes.first.x, axes.first.y, axes.first.z)
++            if (!facesCamera(n.x, n.y, n.z)) continue
++            val u = rot(axes.second.x, axes.second.y, axes.second.z)
++            val v = rot(axes.third.x, axes.third.y, axes.third.z)
++            val corners = FloatArray(8)
++            var depthSum = 0f
++            val signs = floatArrayOf(-1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f)
++            for (c in 0 until 4) {
++                val su = signs[c * 2]
++                val sv = signs[c * 2 + 1]
++                depthSum += project(
++                    cx + (n.x + u.x * su + v.x * sv) * h,
++                    cy + (n.y + u.y * su + v.y * sv) * h,
++                    cz + (n.z + u.z * su + v.z * sv) * h
++                )
++                corners[c * 2] = out[0]
++                corners[c * 2 + 1] = out[1]
++            }
++            val faceColor = mix(0xFFBDBDBD.toInt(), Color.WHITE, shade(n.x, n.y, n.z, false))
++            val pipPts = ArrayList<FloatArray>()
++            for ((pu, pv) in pipLayouts[pips] ?: emptyList()) {
++                val pz = project(
++                    cx + (n.x * 1.01f + u.x * pu * 2f + v.x * pv * 2f) * h,
++                    cy + (n.y * 1.01f + u.y * pu * 2f + v.y * pv * 2f) * h,
++                    cz + (n.z * 1.01f + u.z * pu * 2f + v.z * pv * 2f) * h
++                )
++                pipPts.add(floatArrayOf(out[0], out[1], h * 0.2f * scaleAt(pz)))
++            }
++            val pipColor = if (pips == 1) 0xFFD32F2F.toInt() else 0xFF212121.toInt()
++            add(depthSum / 4f - 0.05f, cy - h) {
++                val path = Path()
++                path.moveTo(corners[0], corners[1])
++                path.lineTo(corners[2], corners[3])
++                path.lineTo(corners[4], corners[5])
++                path.lineTo(corners[6], corners[7])
++                path.close()
++                fill.shader = null
++                fill.color = faceColor
++                cv.drawPath(path, fill)
++                stroke.shader = null
++                stroke.strokeWidth = max(1f, unit * 0.008f)
++                stroke.color = 0xFF9E9E9E.toInt()
++                cv.drawPath(path, stroke)
++                fill.color = pipColor
++                for (pp in pipPts) cv.drawCircle(pp[0], pp[1], pp[2], fill)
++            }
++        }
++        // tiny stalk holding the die
++        val z0 = project(top.x, top.y, top.z)
++        val ax = out[0]
++        val ay = out[1]
++        project(cx, cy - h, cz)
++        val bx = out[0]
++        val by = out[1]
++        add(z0 + 0.05f, top.y) {
++            stroke.shader = null
++            stroke.strokeWidth = unit * 0.02f
++            stroke.color = 0xFF33691E.toInt()
++            cv.drawLine(ax, ay, bx, by, stroke)
++        }
++    }
++
++    /** Absurd fruit #2: a tiny ringed planet. */
++    private fun addSaturn(add: (Float, Float, () -> Unit) -> Unit, top: V) {
++        val cx = top.x
++        val cy = top.y + 0.24f
++        val cz = top.z
++        sphere(add, cx, cy, cz, 0.16f, 0xFFFFE0B2.toInt(), 0xFFE65100.toInt())
++        val ringR = 0.32f
++        val tilt = 0.5f
++        val n = 40
++        val spin = if (staticView) 0f else time * 0.3f
++        for (i in 0 until n) {
++            val a0 = spin + i * 2f * PI.toFloat() / n
++            val a1 = spin + (i + 1) * 2f * PI.toFloat() / n
++            val x0 = ringR * cos(a0)
++            val z0r = ringR * sin(a0)
++            val x1 = ringR * cos(a1)
++            val z1r = ringR * sin(a1)
++            val za = project(cx + x0, cy - z0r * sin(tilt), cz + z0r * cos(tilt))
++            val ax = out[0]
++            val ay = out[1]
++            val zb = project(cx + x1, cy - z1r * sin(tilt), cz + z1r * cos(tilt))
++            val bx = out[0]
++            val by = out[1]
++            val sw = 0.045f * scaleAt((za + zb) / 2f)
++            val color = if (i % 2 == 0) 0xFFD7CCC8.toInt() else 0xFFBCAAA4.toInt()
++            add((za + zb) / 2f, cy) {
++                stroke.shader = null
++                stroke.strokeWidth = sw
++                stroke.color = color
++                cv.drawLine(ax, ay, bx, by, stroke)
++            }
++        }
++    }
++
++    // ------------------------------------------------------------------ leaves and petals
++
++    /** Leaf outline half-width at u (0 base .. 1 tip) for each leaf shape; -1 = petal. */
++    private fun halfWidth(shape: Int, u: Float): Float {
++        val s = max(0f, sin(PI.toFloat() * u))
++        return when (shape) {
++            1 -> s.pow(0.6f) * (1f - 0.4f * u)                                  // willow: long and narrow
++            2 -> s.pow(0.45f) * (1f - 0.45f * u)                                // round heart
++            3 -> s.pow(0.85f) * (1f - 0.2f * u) * (1f + 0.18f * sin(u * PI.toFloat() * 7f)) // serrated
++            -1 -> s.pow(0.7f)                                                   // petal
++            else -> s.pow(0.85f) * (1f - 0.25f * u)                             // oval
++        }
 +    }
 +
 +    private fun addLeaf(
 +        add: (Float, Float, () -> Unit) -> Unit,
 +        bx: Float, by: Float, bz: Float,
-+        az: Float, el: Float, length: Float, width: Float, droop: Float,
-+        dark: Int, light: Int, flutter: Float, petal: Boolean = false
++        az: Float, el: Float, length: Float, shape: Int, droop: Float,
++        dark: Int, light: Int, flutter: Float, widthMul: Float = 0f
 +    ) {
 +        if (length <= 0.01f) return
++        val lenMul = when (shape) {
++            1 -> 1.25f
++            2 -> 0.78f
++            else -> 1f
++        }
++        val wMul = if (widthMul > 0f) widthMul else when (shape) {
++            1 -> 0.2f
++            2 -> 0.6f
++            3 -> 0.44f
++            else -> 0.42f
++        }
++        val len = length * lenMul
++        val width = len * wMul
 +        val elev = el + flutter
 +        val fx = cos(elev) * cos(az)
 +        val fy = sin(elev)
 +        val fz = cos(elev) * sin(az)
 +        val sx = -sin(az)
 +        val sz = cos(az)
-+        // normal = side x forward
-+        var nx = 0f * fz - sz * fy
++        var nx = -sz * fy
 +        var ny = sz * fx - sx * fz
-+        var nz = sx * fy - 0f * fx
++        var nz = sx * fy
 +        val nl = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(0.0001f)
 +        nx /= nl
 +        ny /= nl
 +        nz /= nl
 +
-+        val steps = 9
++        val steps = if (shape == 3) 18 else 10
 +        val pts = FloatArray((steps + 1) * 4)
 +        var depthSum = 0f
 +        var minY = by
-+        // left edge from base to tip, then right edge back
 +        for (k in 0..steps) {
 +            val u = k / steps.toFloat()
-+            val half = width * max(0f, sin(PI.toFloat() * u)).pow(0.85f) * (1f - 0.25f * u) * (if (petal) 1.15f else 1f)
-+            val along = length * u
++            val half = width * halfWidth(shape, u)
++            val along = len * u
 +            val dropY = -droop * along * along
 +            val cup = 0.12f * width
 +            for (side in 0..1) {
@@ -652,7 +983,7 @@ index 0000000..e0b4fbd
 +        project(bx, by, bz)
 +        val baseX = out[0]
 +        val baseY = out[1]
-+        project(bx + fx * length, by + fy * length - droop * length * length, bz + fz * length)
++        project(bx + fx * len, by + fy * len - droop * len * len, bz + fz * len)
 +        val tipX = out[0]
 +        val tipY = out[1]
 +        val depth = depthSum / ((steps + 1) * 2)
@@ -661,6 +992,7 @@ index 0000000..e0b4fbd
 +        val facing = facesCamera(nx, ny, nz)
 +        val baseColor = mix(dark, light, s * (if (facing) 0.85f else 0.55f))
 +        val tipColor = mix(dark, light, min(1f, s * (if (facing) 1.15f else 0.75f)))
++        val petal = shape == -1
 +
 +        add(depth, minY) {
 +            val path = Path()
@@ -843,10 +1175,10 @@ index 0000000..8be71d1
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/PomodoroEngine.kt b/app/src/main/java/org/torproject/android/timer/PomodoroEngine.kt
 new file mode 100644
-index 0000000..018a78b
+index 0000000..50bf1ed
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/PomodoroEngine.kt
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,267 @@
 +package org.torproject.android.timer
 +
 +import android.content.Context
@@ -887,6 +1219,12 @@ index 0000000..018a78b
 +
 +    private fun begin(context: Context, store: StudyStore, phase: Int, startAt: Long, run: Boolean) {
 +        val len = store.phaseLengthMs(phase)
++        if (phase == Phase.FOCUS) {
++            // every focus session plants a new, random kind of plant
++            store.newSpecies()
++            store.plantWithered = false
++            store.plantBurned = false
++        }
 +        store.pomoPhase = phase
 +        store.pomoLen = len
 +        if (run) {
@@ -911,6 +1249,17 @@ index 0000000..018a78b
 +            if (fs > 0L) store.addSession(store.pomoSubjectId, fs, endAt)
 +            store.pomoFocusStart = 0L
 +            store.lastPlantProgress = grown
++            val minutes = (store.pomoLen / 60_000L).toInt()
++            store.lastFocusMin = minutes
++            if (natural) {
++                // Finished without leaving: a random flower or fruit appears
++                val bloom = java.util.Random().nextInt(Blooms.COUNT)
++                store.curBloom = bloom
++                store.addPlant(endAt, minutes, bloom, PlantState.BLOOMED, 1f, store.pomoSubjectId)
++            } else {
++                store.curBloom = -1
++                recordUnfinished(store, endAt, grown)
++            }
 +            // A skipped focus still moves along the set; only finished ones count as pomodoros
 +            store.pomoCycle = store.pomoCycle + 1
 +            if (natural) store.incPomo(store.dayKey(endAt))
@@ -979,8 +1328,19 @@ index 0000000..018a78b
 +        finish(context, store, now, natural = false, focusMayRun = false)
 +    }
 +
++    /** A focus left early still keeps its plant, without a flower, if it got somewhere. */
++    private fun recordUnfinished(store: StudyStore, endAt: Long, grown: Float) {
++        val minutes = (store.pomoLen / 60_000L).toInt()
++        if (grown * minutes >= 3f) {
++            store.addPlant(endAt, minutes, -1, PlantState.UNFINISHED, grown, store.pomoSubjectId)
++        }
++    }
++
 +    fun stop(context: Context, store: StudyStore, now: Long) {
 +        if (store.pomoPhase == Phase.IDLE) return
++        if (store.pomoPhase == Phase.FOCUS && !isReady(store)) {
++            recordUnfinished(store, now, fraction(store, now))
++        }
 +        if (store.pomoPhase == Phase.FOCUS && !store.pomoPaused && store.pomoFocusStart > 0L) {
 +            store.addSession(store.pomoSubjectId, store.pomoFocusStart, now)
 +        }
@@ -1005,9 +1365,43 @@ index 0000000..018a78b
 +        }
 +    }
 +
++    /** Starts over with a fresh seed after a withered or burned plant. */
++    fun replant(context: Context, store: StudyStore) {
++        PomodoroAlarmReceiver.cancel(context)
++        store.pomoPhase = Phase.IDLE
++        store.pomoPaused = false
++        store.pomoFocusStart = 0L
++        store.pomoCycle = 0
++        store.plantWithered = false
++        store.plantBurned = false
++        store.lastPlantProgress = 0f
++        store.witherProgress = 0f
++        store.curBloom = -1
++        store.newSpecies()
++    }
++
++    /** Turning on the hidden connection during focus: the plant burns. Study time is kept. */
++    fun burn(context: Context, store: StudyStore, now: Long) {
++        val grown = fraction(store, now)
++        val minutes = (store.pomoLen / 60_000L).toInt()
++        if (store.pomoFocusStart > 0L) store.addSession(store.pomoSubjectId, store.pomoFocusStart, now)
++        store.addPlant(now, minutes, -1, PlantState.BURNED, grown, store.pomoSubjectId)
++        store.pomoFocusStart = 0L
++        store.pomoPhase = Phase.IDLE
++        store.pomoPaused = false
++        store.pomoCycle = 0
++        store.lastPlantProgress = 0f
++        store.witherProgress = grown
++        store.plantWithered = false
++        store.plantBurned = true
++        store.burnNotice = true
++        PomodoroAlarmReceiver.cancel(context)
++    }
++
 +    /** Leaving the app during focus: keep the study time, wither the plant at its current stage. */
 +    fun wither(context: Context, store: StudyStore, now: Long) {
 +        val grown = fraction(store, now)
++        store.addPlant(now, (store.pomoLen / 60_000L).toInt(), -1, PlantState.WITHERED, grown, store.pomoSubjectId)
 +        if (store.pomoFocusStart > 0L) store.addSession(store.pomoSubjectId, store.pomoFocusStart, now)
 +        store.pomoFocusStart = 0L
 +        store.pomoPhase = Phase.IDLE
@@ -1054,10 +1448,10 @@ index 0000000..018a78b
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/StudyStore.kt b/app/src/main/java/org/torproject/android/timer/StudyStore.kt
 new file mode 100644
-index 0000000..95b341f
+index 0000000..48cf9b7
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/StudyStore.kt
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,581 @@
 +package org.torproject.android.timer
 +
 +import android.content.Context
@@ -1076,6 +1470,34 @@ index 0000000..95b341f
 +}
 +
 +class Todo(val id: Long, val day: String, var subjectId: Long, var text: String, var done: Boolean)
++
++/** A plant grown in one focus session, kept in the greenhouse. */
++class GrownPlant(
++    val id: Long,
++    val day: String,
++    val endMs: Long,
++    val minutes: Int,
++    val leaf: Int,
++    val stem: Int,
++    val color: Int,
++    val bloom: Int,
++    val state: Int,
++    val growth: Float,
++    val subjectId: Long
++)
++
++object PlantState {
++    const val BLOOMED = 0
++    const val UNFINISHED = 1
++    const val WITHERED = 2
++    const val BURNED = 3
++}
++
++object Blooms {
++    val NAMES = arrayOf("데이지", "튤립", "해바라기", "벚꽃", "라벤더", "수국", "체리", "블루베리", "주사위 열매", "토성 열매")
++    const val COUNT = 10
++    fun isFruit(b: Int) = b >= 6
++}
 +
 +object Phase {
 +    const val IDLE = 0
@@ -1096,6 +1518,7 @@ index 0000000..95b341f
 +    val subjects = ArrayList<Subject>()
 +    val sessions = ArrayList<Session>()
 +    val todos = ArrayList<Todo>()
++    val garden = ArrayList<GrownPlant>()
 +
 +    init {
 +        load()
@@ -1220,6 +1643,77 @@ index 0000000..95b341f
 +        get() = prefs.getFloat("last_plant_progress", 0f)
 +        set(v) = put { putFloat("last_plant_progress", v) }
 +
++    var plantBurned: Boolean
++        get() = prefs.getBoolean("plant_burned", false)
++        set(v) = put { putBoolean("plant_burned", v) }
++
++    var burnNotice: Boolean
++        get() = prefs.getBoolean("burn_notice", false)
++        set(v) = put { putBoolean("burn_notice", v) }
++
++    // Species of the plant in the pot right now
++    var curLeaf: Int
++        get() = prefs.getInt("cur_leaf", 0)
++        set(v) = put { putInt("cur_leaf", v) }
++
++    var curStem: Int
++        get() = prefs.getInt("cur_stem", 0)
++        set(v) = put { putInt("cur_stem", v) }
++
++    var curColor: Int
++        get() = prefs.getInt("cur_color", 0xFF66BB6A.toInt())
++        set(v) = put { putInt("cur_color", v) }
++
++    var curBloom: Int
++        get() = prefs.getInt("cur_bloom", -1)
++        set(v) = put { putInt("cur_bloom", v) }
++
++    var lastFocusMin: Int
++        get() = prefs.getInt("last_focus_min", 25)
++        set(v) = put { putInt("last_focus_min", v) }
++
++    // Set when the hidden screen is opened during focus, checked on return
++    var hiddenDuringFocus: Boolean
++        get() = prefs.getBoolean("hidden_during_focus", false)
++        set(v) = put { putBoolean("hidden_during_focus", v) }
++
++    var vpnBeforeHidden: Boolean
++        get() = prefs.getBoolean("vpn_before_hidden", false)
++        set(v) = put { putBoolean("vpn_before_hidden", v) }
++
++    /** Picks a new random plant: leaf shape, stem shape and a green leaf color. */
++    fun newSpecies() {
++        val r = java.util.Random()
++        curLeaf = r.nextInt(4)
++        curStem = r.nextInt(4)
++        val hsv = floatArrayOf(
++            80f + r.nextFloat() * 75f,
++            0.42f + r.nextFloat() * 0.45f,
++            0.55f + r.nextFloat() * 0.38f
++        )
++        curColor = android.graphics.Color.HSVToColor(hsv)
++        curBloom = -1
++    }
++
++    fun addPlant(endMs: Long, minutes: Int, bloom: Int, state: Int, growth: Float, subjectId: Long) {
++        garden.add(
++            GrownPlant(newId(), dayKey(endMs), endMs, minutes, curLeaf, curStem, curColor, bloom, state, growth, subjectId)
++        )
++        saveGarden()
++    }
++
++    fun saveGarden() {
++        val arr = JSONArray()
++        for (g in garden) {
++            arr.put(
++                JSONObject().put("id", g.id).put("day", g.day).put("end", g.endMs).put("min", g.minutes)
++                    .put("leaf", g.leaf).put("stem", g.stem).put("color", g.color).put("bloom", g.bloom)
++                    .put("state", g.state).put("growth", g.growth.toDouble()).put("sid", g.subjectId)
++            )
++        }
++        put { putString("garden", arr.toString()) }
++    }
++
 +    /** Length of the current pomodoro phase, including any +5 minute extensions. */
 +    var pomoLen: Long
 +        get() = prefs.getLong("pomo_len", phaseLengthMs(pomoPhase))
@@ -1283,6 +1777,22 @@ index 0000000..95b341f
 +        } catch (_: Exception) {
 +        }
 +
++        garden.clear()
++        try {
++            val arr = JSONArray(prefs.getString("garden", "[]"))
++            for (i in 0 until arr.length()) {
++                val o = arr.getJSONObject(i)
++                garden.add(
++                    GrownPlant(
++                        o.getLong("id"), o.getString("day"), o.getLong("end"), o.getInt("min"),
++                        o.getInt("leaf"), o.getInt("stem"), o.getInt("color"), o.getInt("bloom"),
++                        o.getInt("state"), o.getDouble("growth").toFloat(), o.optLong("sid", -1L)
++                    )
++                )
++            }
++        } catch (_: Exception) {
++        }
++
 +        try {
 +            val arr = JSONArray(prefs.getString("todos", "[]"))
 +            for (i in 0 until arr.length()) {
@@ -1331,8 +1841,10 @@ index 0000000..95b341f
 +    fun clearRecords() {
 +        sessions.clear()
 +        todos.clear()
++        garden.clear()
 +        saveSessions()
 +        saveTodos()
++        saveGarden()
 +        val editor = prefs.edit()
 +        for (key in prefs.all.keys) {
 +            if (key.startsWith("pomo_done_") || key.startsWith("wither_")) editor.remove(key)
@@ -1822,10 +2334,10 @@ index 0000000..8595a39
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/TimerActivity.kt b/app/src/main/java/org/torproject/android/timer/TimerActivity.kt
 new file mode 100644
-index 0000000..eb2635d
+index 0000000..194bb0c
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/TimerActivity.kt
-@@ -0,0 +1,1774 @@
+@@ -0,0 +1,1990 @@
 +package org.torproject.android.timer
 +
 +import android.Manifest
@@ -1834,6 +2346,8 @@ index 0000000..eb2635d
 +import android.content.Intent
 +import android.content.pm.PackageManager
 +import android.content.res.ColorStateList
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
 +import android.graphics.Color
 +import android.graphics.Paint
 +import android.graphics.Typeface
@@ -1856,6 +2370,7 @@ index 0000000..eb2635d
 +import android.widget.CheckBox
 +import android.widget.EditText
 +import android.widget.FrameLayout
++import android.widget.HorizontalScrollView
 +import android.widget.LinearLayout
 +import android.widget.NumberPicker
 +import android.widget.ScrollView
@@ -1924,6 +2439,9 @@ index 0000000..eb2635d
 +    private var pomoBar: HBarView? = null
 +    private var pomoCycleView: CycleView? = null
 +    private var pomoNextText: TextView? = null
++    private var replantButton: TextView? = null
++    private var todayRow: LinearLayout? = null
++    private var todayRowCount = -1
 +    private var plantView: Plant3DView? = null
 +
 +    // Back button pleading
@@ -2031,7 +2549,7 @@ index 0000000..eb2635d
 +            setBackgroundColor(C_CARD)
 +            setPadding(dpi(10), dpi(8), dpi(10), dpi(8))
 +        }
-+        listOf("홈", "뽀모도로", "나무", "통계").forEachIndexed { i, label ->
++        listOf("홈", "뽀모도로", "온실", "통계").forEachIndexed { i, label ->
 +            val b = tv(label, 15f, C_SUB, true).apply {
 +                gravity = Gravity.CENTER
 +                setPadding(0, dpi(10), 0, dpi(10))
@@ -2083,7 +2601,23 @@ index 0000000..eb2635d
 +        openingInternal = false
 +        backCallback.isEnabled = true
 +        backCount = 0
++        if (store.hiddenDuringFocus) {
++            store.hiddenDuringFocus = false
++            // Turned the hidden connection on during focus: the plant goes up in flames
++            if (!store.vpnBeforeHidden && isVpnActive() && store.pomoPhase == Phase.FOCUS && !PomodoroEngine.isReady(store)) {
++                PomodoroEngine.burn(this, store, System.currentTimeMillis())
++            }
++        }
 +        pomoCheck(System.currentTimeMillis(), feedback = false)
++        if (store.burnNotice) {
++            store.burnNotice = false
++            tab = 1
++            AlertDialog.Builder(this)
++                .setTitle("식물이 불탔어요")
++                .setMessage("집중하는 중에 연결을 켜서 식물이 타버렸어요. 그때까지 공부한 시간은 저장됐고, 탄 식물은 온실에 남아요.")
++                .setPositiveButton("다시 심을게요", null)
++                .show()
++        }
 +        if (store.witherNotice) {
 +            store.witherNotice = false
 +            AlertDialog.Builder(this)
@@ -2138,7 +2672,7 @@ index 0000000..eb2635d
 +        clearViewRefs()
 +        val view = when (index) {
 +            1 -> buildPomo()
-+            2 -> buildTree()
++            2 -> buildGreenhouse()
 +            3 -> buildStats()
 +            else -> buildHome()
 +        }
@@ -2165,12 +2699,90 @@ index 0000000..eb2635d
 +        pomoBar = null
 +        pomoCycleView = null
 +        pomoNextText = null
++        replantButton = null
++        todayRow = null
++        todayRowCount = -1
 +        plantView = null
 +    }
 +
 +    private fun openHidden() {
 +        openingInternal = true
++        if (store.pomoPhase == Phase.FOCUS && !store.pomoPaused) {
++            store.hiddenDuringFocus = true
++            store.vpnBeforeHidden = isVpnActive()
++        }
 +        startActivity(Intent(this, OrbotActivity::class.java))
++    }
++
++    @Suppress("DEPRECATION")
++    private fun isVpnActive(): Boolean {
++        return try {
++            val cm = getSystemService(ConnectivityManager::class.java) ?: return false
++            cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }
++        } catch (_: Exception) {
++            false
++        }
++    }
++
++    /** Applies a garden plant's species to a plant view. */
++    private fun applyPlant(view: Plant3DView, g: GrownPlant) {
++        view.leafShape = g.leaf
++        view.stemShape = g.stem
++        view.leafColor = g.color
++        view.focusMinutes = g.minutes
++        view.bloom = if (g.state == PlantState.BLOOMED) g.bloom else -1
++        view.progress = if (g.state == PlantState.BLOOMED) 1f else g.growth
++        view.withered = g.state == PlantState.WITHERED
++        view.burned = g.state == PlantState.BURNED
++    }
++
++    private fun plantLabel(g: GrownPlant): String = when (g.state) {
++        PlantState.BLOOMED -> Blooms.NAMES.getOrElse(g.bloom) { "꽃" }
++        PlantState.WITHERED -> "시든 식물"
++        PlantState.BURNED -> "탄 식물"
++        else -> "덜 자란 식물"
++    }
++
++    private fun miniPlant(g: GrownPlant, sizeDp: Int): View {
++        val box = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            gravity = Gravity.CENTER_HORIZONTAL
++            background = pressable(rounded(0xFF142019.toInt(), 14f), 14f)
++            setPadding(dpi(4), dpi(6), dpi(4), dpi(8))
++        }
++        val v = Plant3DView(this)
++        v.staticView = true
++        v.fixedYaw = (g.id % 628) / 100f
++        applyPlant(v, g)
++        box.addView(v, LinearLayout.LayoutParams(MATCH, dpi(sizeDp)))
++        box.addView(tv(plantLabel(g), 12f, if (g.state == PlantState.BLOOMED) C_TEXT else C_SUB, g.state == PlantState.BLOOMED).apply {
++            gravity = Gravity.CENTER
++            maxLines = 1
++        })
++        box.addView(tv("${g.minutes}분 · ${fmtClock(g.endMs)}", 11f, C_SUB).apply { gravity = Gravity.CENTER })
++        box.setOnClickListener { showPlant(g) }
++        return box
++    }
++
++    private fun showPlant(g: GrownPlant) {
++        val box = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            gravity = Gravity.CENTER_HORIZONTAL
++            setPadding(dpi(16), dpi(8), dpi(16), 0)
++        }
++        val v = Plant3DView(this)
++        applyPlant(v, g)
++        box.addView(v, LinearLayout.LayoutParams(MATCH, dpi(320)))
++        val leafNames = arrayOf("타원 잎", "버들 잎", "둥근 잎", "톱니 잎")
++        val stemNames = arrayOf("곧은 줄기", "지그재그 줄기", "나선 줄기", "휘어진 줄기")
++        val info = "${leafNames.getOrElse(g.leaf) { "" }} · ${stemNames.getOrElse(g.stem) { "" }}\n" +
++            "${store.subjectName(g.subjectId)} · ${g.minutes}분 집중 · ${SimpleDateFormat("M월 d일 HH:mm", Locale.KOREAN).format(Date(g.endMs))}"
++        box.addView(tv(info, 13f, C_SUB).apply { gravity = Gravity.CENTER }, lp(top = 6))
++        AlertDialog.Builder(this)
++            .setTitle(plantLabel(g))
++            .setView(box)
++            .setPositiveButton("닫기", null)
++            .show()
 +    }
 +
 +    private fun updateKeepScreen() {
@@ -2674,6 +3286,14 @@ index 0000000..eb2635d
 +        plantView = plant
 +        main.addView(plant, lp(MATCH, dpi(250), 4))
 +        main.addView(tv("식물을 손가락으로 돌려볼 수 있어요", 11f, C_SUB))
++        val replant = btn("다시 심기", true) {
++            PomodoroEngine.replant(this, store)
++            showBanner("새 씨앗을 심었어요. 이번엔 끝까지 키워봐요")
++            syncRunningNotification()
++            updatePomo(System.currentTimeMillis())
++        }
++        replantButton = replant
++        main.addView(replant, lp(dpi(180), WRAP, 8))
 +        pomoClock = numberText("25:00", 54f).apply {
 +            setPadding(0, dpi(6), 0, 0)
 +            setOnLongClickListener { openHidden(); true }
@@ -2691,6 +3311,15 @@ index 0000000..eb2635d
 +        pomoCycleText = tv("", 12f, C_SUB).apply { gravity = Gravity.CENTER }
 +        main.addView(pomoCycleText, lp(MATCH, WRAP, 2))
 +        col.addView(main, lp())
++
++        // Plants grown today line up next to the pot
++        col.addView(sectionTitle("오늘 키운 식물"), lp(top = 18))
++        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++        todayRow = row
++        col.addView(HorizontalScrollView(this).apply {
++            isHorizontalScrollBarEnabled = false
++            addView(row)
++        }, lp(top = 8))
 +
 +        // Controls: stop · start · skip
 +        val controls = LinearLayout(this).apply {
@@ -2795,7 +3424,7 @@ index 0000000..eb2635d
 +            Phase.FOCUS -> (if (PomodoroEngine.isReady(store)) "집중 준비" else if (paused) "집중 · 멈춤" else "집중 중") to C_ACCENT
 +            Phase.SHORT -> (if (PomodoroEngine.isReady(store)) "짧은 휴식 준비" else if (paused) "짧은 휴식 · 멈춤" else "짧은 휴식") to C_WARN
 +            Phase.LONG -> (if (PomodoroEngine.isReady(store)) "긴 휴식 준비" else if (paused) "긴 휴식 · 멈춤" else "긴 휴식") to C_WARN
-+            else -> (if (store.plantWithered) "식물이 시들었어요" else "씨앗을 심을 준비 완료") to C_SUB
++            else -> (if (store.plantBurned) "식물이 불탔어요" else if (store.plantWithered) "식물이 시들었어요" else "씨앗을 심을 준비 완료") to C_SUB
 +        }
 +        pomoPhaseText?.text = label
 +        pomoPhaseText?.setTextColor(color)
@@ -2807,14 +3436,46 @@ index 0000000..eb2635d
 +            it.invalidate()
 +        }
 +
++        val witheredNow = phase == Phase.IDLE && store.plantWithered
++        val burnedNow = phase == Phase.IDLE && store.plantBurned
 +        plantView?.let {
-+            val witheredNow = phase == Phase.IDLE && store.plantWithered
++            it.leafShape = store.curLeaf
++            it.stemShape = store.curStem
++            it.leafColor = store.curColor
 +            it.withered = witheredNow
++            it.burned = burnedNow
 +            it.animateGrowth = phase == Phase.FOCUS && !paused
-+            it.progress = when (phase) {
-+                Phase.FOCUS -> frac
-+                Phase.SHORT, Phase.LONG -> store.lastPlantProgress
-+                else -> if (witheredNow) store.witherProgress else 0f
++            when (phase) {
++                Phase.FOCUS -> {
++                    it.focusMinutes = (PomodoroEngine.length(store) / 60_000L).toInt()
++                    it.bloom = -1
++                    it.progress = frac
++                }
++                Phase.SHORT, Phase.LONG -> {
++                    it.focusMinutes = store.lastFocusMin
++                    it.bloom = store.curBloom
++                    it.progress = store.lastPlantProgress
++                }
++                else -> {
++                    it.focusMinutes = if (witheredNow || burnedNow) (store.pomoLen / 60_000L).toInt() else store.focusMin
++                    it.bloom = -1
++                    it.progress = if (witheredNow || burnedNow) store.witherProgress else 0f
++                }
++            }
++        }
++        replantButton?.visibility = if (witheredNow || burnedNow) View.VISIBLE else View.GONE
++
++        // Refresh today's plant row when a new plant was added
++        val todayPlants = store.garden.filter { it.day == store.dayKey(now) }
++        if (todayRow != null && todayPlants.size != todayRowCount) {
++            todayRowCount = todayPlants.size
++            val row = todayRow!!
++            row.removeAllViews()
++            if (todayPlants.isEmpty()) {
++                row.addView(tv("뽀모도로를 끝내면 여기 식물이 하나씩 늘어나요.", 13f, C_SUB))
++            }
++            for (g in todayPlants.reversed()) {
++                row.addView(miniPlant(g, 96), LinearLayout.LayoutParams(dpi(104), WRAP).apply { rightMargin = dpi(8) })
 +            }
 +        }
 +
@@ -2860,7 +3521,9 @@ index 0000000..eb2635d
 +            val breakRunning = store.pomoPhase != Phase.FOCUS && store.pomoPhase != Phase.IDLE && !store.pomoPaused
 +            showBanner(
 +                if (finished.last() == Phase.FOCUS) {
-+                    if (breakRunning) "집중 끝! 식물이 다 자랐어요. 휴식 시작" else "집중 끝! 식물이 다 자랐어요. 휴식을 시작해볼까요?"
++                    val bloomName = Blooms.NAMES.getOrElse(store.curBloom) { "꽃" }
++                    val kind = if (Blooms.isFruit(store.curBloom)) "열렸어요" else "피었어요"
++                    if (breakRunning) "집중 끝! $bloomName${if (Blooms.isFruit(store.curBloom)) "이" else "가"} $kind. 휴식 시작" else "집중 끝! $bloomName${if (Blooms.isFruit(store.curBloom)) "이" else "가"} $kind. 휴식을 시작해볼까요?"
 +                } else {
 +                    if (store.pomoPhase == Phase.FOCUS && !store.pomoPaused) "휴식 끝! 다시 집중 시작" else "휴식 끝! 준비되면 집중을 시작하세요"
 +                }
@@ -2932,26 +3595,34 @@ index 0000000..eb2635d
 +        40 to "나무", 80 to "큰 나무", 150 to "아름드리 나무", 300 to "열매 맺는 나무"
 +    )
 +
-+    private fun buildTree(): View {
-+        val now = System.currentTimeMillis()
-+        val col = column()
-+        val total = store.timeBetween(0L, now + 1, now)
-+        val hours = total / 3_600_000f
++    private fun treeStage(totalMs: Long): Pair<Int, Float> {
++        val hours = totalMs / 3_600_000f
 +        var stage = 0
 +        for (i in treeStages.indices) if (hours >= treeStages[i].first) stage = i
 +        val last = treeStages.size - 1
-+        val stageFrac = if (stage >= last) 1f else {
++        val frac = if (stage >= last) 1f else {
 +            val a = treeStages[stage].first.toFloat()
 +            val b = treeStages[stage + 1].first.toFloat()
 +            ((hours - a) / (b - a)).coerceIn(0f, 1f)
 +        }
++        return stage to frac
++    }
++
++    private fun buildGreenhouse(): View {
++        val now = System.currentTimeMillis()
++        val col = column()
++        val total = store.timeBetween(0L, now + 1, now)
++        val (stage, stageFrac) = treeStage(total)
++        val last = treeStages.size - 1
 +        val growth = ((stage + stageFrac) / last).coerceIn(0f, 1f)
 +
++        // My tree
++        col.addView(sectionTitle("내 나무"), lp())
 +        val main = card().apply { gravity = Gravity.CENTER_HORIZONTAL }
 +        val tree = Tree3DView(this)
 +        tree.growth = growth
 +        tree.showFruit = stage >= last
-+        main.addView(tree, lp(MATCH, dpi(320)))
++        main.addView(tree, lp(MATCH, dpi(300)))
 +        main.addView(tv("손가락으로 돌려볼 수 있어요", 11f, C_SUB))
 +        main.addView(tv(treeStages[stage].second, 24f, C_TEXT, true), lp(WRAP, WRAP, 10))
 +        main.addView(tv("총 공부 시간 ${fmtKor(total)}", 14f, C_SUB), lp(WRAP, WRAP, 2))
@@ -2964,29 +3635,86 @@ index 0000000..eb2635d
 +        } else {
 +            main.addView(tv("다 자랐어요! 열매가 열렸어요", 13f, C_WARN, true), lp(WRAP, WRAP, 8))
 +        }
-+        col.addView(main, lp())
++        col.addView(main, lp(top = 8))
 +
-+        val today = store.timeOnDay(store.dayStart(now), now)
-+        val todayCard = card()
-+        todayCard.addView(tv("오늘 자란 만큼", 13f, C_SUB))
-+        todayCard.addView(tv(if (today > 0) "+${fmtKor(today)}" else "아직 0분이에요", 20f, C_ACCENT, true), lp(top = 2))
-+        todayCard.addView(tv("스톱워치와 뽀모도로로 공부한 시간이 모두 나무에 쌓여요. 이 나무는 시들지 않아요.", 12f, C_SUB), lp(top = 6))
-+        col.addView(todayCard, lp(top = 10))
++        // Bloom collection
++        val counts = IntArray(Blooms.COUNT)
++        for (g in store.garden) if (g.state == PlantState.BLOOMED && g.bloom in 0 until Blooms.COUNT) counts[g.bloom]++
++        val found = counts.count { it > 0 }
++        col.addView(sectionTitle("꽃과 열매 도감 $found / ${Blooms.COUNT}"), lp(top = 22))
++        val dex = card()
++        for (r in 0 until 2) {
++            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++            for (c in 0 until 5) {
++                val i = r * 5 + c
++                val got = counts[i] > 0
++                val chip = tv(if (got) "${Blooms.NAMES[i]}\n×${counts[i]}" else "???\n${if (Blooms.isFruit(i)) "열매" else "꽃"}", 11f, if (got) C_TEXT else C_SUB, got).apply {
++                    gravity = Gravity.CENTER
++                    background = rounded(if (got) withAlpha(if (Blooms.isFruit(i)) C_WARN else C_ACCENT, 50) else C_LINE, 10f)
++                    setPadding(dpi(2), dpi(8), dpi(2), dpi(8))
++                }
++                line.addView(chip, LinearLayout.LayoutParams(0, WRAP, 1f).apply {
++                    leftMargin = dpi(3)
++                    rightMargin = dpi(3)
++                })
++            }
++            dex.addView(line, lp(top = if (r == 0) 0 else 6))
++        }
++        dex.addView(tv("뽀모도로를 나가지 않고 끝까지 하면 꽃이나 열매 중 하나가 랜덤으로 생겨요. 열매 중엔 이상한 것도 있대요.", 12f, C_SUB), lp(top = 8))
++        col.addView(dex, lp(top = 8))
 +
-+        col.addView(sectionTitle("성장 단계"), lp(top = 22))
-+        val list = card()
-+        for ((i, s) in treeStages.withIndex()) {
-+            val reached = i <= stage
-+            val row = LinearLayout(this).apply {
++        // Greenhouse by date
++        col.addView(sectionTitle("내 온실 · 식물 ${store.garden.size}그루"), lp(top = 22))
++        if (store.garden.isEmpty()) {
++            col.addView(card().apply {
++                addView(tv("아직 비어 있어요. 뽀모도로로 첫 식물을 키워보세요.", 14f, C_SUB))
++            }, lp(top = 8))
++        }
++        val byDay = store.garden.groupBy { it.day }.toSortedMap(compareByDescending { it })
++        val keyFormat = SimpleDateFormat("yyyyMMdd", Locale.US)
++        for ((day, plants) in byDay) {
++            val date = try { keyFormat.parse(day) } catch (_: Exception) { null }
++            val dayStart = if (date != null) store.dayStart(date.time + store.dayStartHour * 3_600_000L) else now
++            val dayEnd = store.nextDayStart(dayStart)
++            val upTo = store.timeBetween(0L, minOf(dayEnd, now + 1), now)
++            val (dStage, dFrac) = treeStage(upTo)
++            val dayCard = card()
++            val header = LinearLayout(this).apply {
 +                orientation = LinearLayout.HORIZONTAL
 +                gravity = Gravity.CENTER_VERTICAL
 +            }
-+            row.addView(tv(if (reached) "●" else "○", 14f, if (reached) C_ACCENT else C_LINE), LinearLayout.LayoutParams(dpi(26), WRAP))
-+            row.addView(tv(s.second, 15f, if (reached) C_TEXT else C_SUB, i == stage), LinearLayout.LayoutParams(0, WRAP, 1f))
-+            row.addView(tv(if (s.first == 0) "시작" else "${s.first}시간", 13f, C_SUB))
-+            list.addView(row, lp(top = if (i == 0) 0 else 10))
++            val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
++            titles.addView(tv(if (date != null) SimpleDateFormat("M월 d일 EEEE", Locale.KOREAN).format(date) else day, 16f, C_TEXT, true))
++            val blooms = plants.count { it.state == PlantState.BLOOMED }
++            titles.addView(tv("식물 ${plants.size}그루 · 꽃과 열매 ${blooms}개", 12f, C_SUB), lp(top = 2))
++            titles.addView(tv("이날의 나무: ${treeStages[dStage].second}", 12f, C_ACCENT), lp(top = 2))
++            header.addView(titles, LinearLayout.LayoutParams(0, WRAP, 1f))
++            val mini = Tree3DView(this)
++            mini.staticView = true
++            mini.growth = ((dStage + dFrac) / last).coerceIn(0f, 1f)
++            mini.showFruit = dStage >= last
++            header.addView(mini, LinearLayout.LayoutParams(dpi(84), dpi(84)))
++            dayCard.addView(header)
++
++            val sorted = plants.sortedBy { it.endMs }
++            var i = 0
++            while (i < sorted.size) {
++                val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++                for (c in 0 until 3) {
++                    if (i + c < sorted.size) {
++                        line.addView(miniPlant(sorted[i + c], 104), LinearLayout.LayoutParams(0, WRAP, 1f).apply {
++                            leftMargin = dpi(3)
++                            rightMargin = dpi(3)
++                        })
++                    } else {
++                        line.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
++                    }
++                }
++                dayCard.addView(line, lp(top = 8))
++                i += 3
++            }
++            col.addView(dayCard, lp(top = 10))
 +        }
-+        col.addView(list, lp(top = 8))
 +        return scroll(col)
 +    }
 +
@@ -3602,10 +4330,10 @@ index 0000000..eb2635d
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/Tree3DView.kt b/app/src/main/java/org/torproject/android/timer/Tree3DView.kt
 new file mode 100644
-index 0000000..6a42094
+index 0000000..8c85eb1
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/Tree3DView.kt
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,335 @@
 +package org.torproject.android.timer
 +
 +import android.annotation.SuppressLint
@@ -3636,6 +4364,10 @@ index 0000000..6a42094
 +
 +    var growth = 0f
 +    var showFruit = false
++
++    /** Thumbnail mode: draws once at a fixed angle with no touch. */
++    var staticView = false
++    var fixedYaw = 0.4f
 +
 +    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
 +    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -3745,6 +4477,7 @@ index 0000000..6a42094
 +
 +    @SuppressLint("ClickableViewAccessibility")
 +    override fun onTouchEvent(event: MotionEvent): Boolean {
++        if (staticView) return false
 +        when (event.actionMasked) {
 +            MotionEvent.ACTION_DOWN -> {
 +                parent?.requestDisallowInterceptTouchEvent(true)
@@ -3779,10 +4512,12 @@ index 0000000..6a42094
 +    override fun onDraw(canvas: Canvas) {
 +        super.onDraw(canvas)
 +        val now = SystemClock.uptimeMillis()
-+        val dt = if (lastFrame == 0L) 0f else min(0.05f, (now - lastFrame) / 1000f)
++        val dt = if (staticView || lastFrame == 0L) 0f else min(0.05f, (now - lastFrame) / 1000f)
 +        lastFrame = now
 +        time += dt
-+        if (!dragging) {
++        if (staticView) {
++            yaw = fixedYaw
++        } else if (!dragging) {
 +            if (abs(spinVelocity) > 0.05f) {
 +                yaw += spinVelocity * dt
 +                spinVelocity *= (1f - 2.5f * dt).coerceIn(0f, 1f)
@@ -3808,7 +4543,7 @@ index 0000000..6a42094
 +        ops.sortByDescending { it.depth }
 +        for (op in ops) op.draw(canvas)
 +
-+        if (isShown) postInvalidateOnAnimation()
++        if (!staticView && isShown) postInvalidateOnAnimation()
 +    }
 +
 +    private fun ring(r: Float, y: Float): Path {
