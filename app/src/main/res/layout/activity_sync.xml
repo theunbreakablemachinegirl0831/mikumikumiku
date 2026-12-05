@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/timer_bg"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="24dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="타이머 동기화"
+            android:textColor="@color/timer_text"
+            android:textSize="24sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/stateText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="@color/timer_card"
+            android:padding="14dp"
+            android:textColor="@color/timer_text"
+            android:textSize="15sp" />
+
+        <TextView
+            style="@style/SyncLabel"
+            android:text="서버 주소 (예: abc.opengw.net 또는 주소:포트)" />
+
+        <EditText
+            android:id="@+id/hostEdit"
+            style="@style/SyncField"
+            android:inputType="textUri" />
+
+        <TextView
+            style="@style/SyncLabel"
+            android:text="아이디" />
+
+        <EditText
+            android:id="@+id/userEdit"
+            style="@style/SyncField"
+            android:inputType="text" />
+
+        <TextView
+            style="@style/SyncLabel"
+            android:text="비밀번호" />
+
+        <EditText
+            android:id="@+id/passEdit"
+            style="@style/SyncField"
+            android:inputType="textPassword" />
+
+        <CheckBox
+            android:id="@+id/verifyCheck"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="인증서 확인 (VPN Gate는 끄기)"
+            android:textColor="@color/timer_sub" />
+
+        <Button
+            android:id="@+id/toggleButton"
+            android:layout_width="match_parent"
+            android:layout_height="64dp"
+            android:layout_marginTop="20dp"
+            android:text="동기화 켜기"
+            android:textSize="18sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/saveButton"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_margin="4dp"
+                android:layout_weight="1"
+                android:text="저장" />
+
+            <Button
+                android:id="@+id/advancedButton"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_margin="4dp"
+                android:layout_weight="1"
+                android:text="자세한 설정" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/backButton"
+            style="@style/Widget.MaterialComponents.Button.TextButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="타이머로 돌아가기" />
+    </LinearLayout>
+</ScrollView>
