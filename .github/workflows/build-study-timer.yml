@@ -48,6 +48,10 @@ jobs:
         working-directory: orbot
         run: |
           chmod +x gradlew
+          # Refresh Tor's built-in bridge list first; the task stops once when files change
+          ./gradlew :app:updateBuiltinBridges --no-daemon || true
+          git add -A
+          git commit -qm "update built-in bridges" || true
           ./gradlew assembleFullpermFossRelease --no-daemon --stacktrace
 
       - name: Publish APK to study-timer-apk branch
