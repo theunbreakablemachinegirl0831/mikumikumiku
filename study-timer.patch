@@ -69,7 +69,7 @@ index a884d5b..c5dc7c2 100644
      }
 diff --git a/app/src/main/java/org/torproject/android/timer/Plant3DView.kt b/app/src/main/java/org/torproject/android/timer/Plant3DView.kt
 new file mode 100644
-index 0000000..258446e
+index 0000000..b4bbcb5
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/Plant3DView.kt
 @@ -0,0 +1,942 @@
@@ -707,19 +707,19 @@ index 0000000..258446e
 +        when (bloom) {
 +            0 -> { // daisy
 +                petals(add, top, 14, 0.22f, 0.42f, 0.28f, 0xFFE0E0E0.toInt(), Color.WHITE)
-+                sphere(add, top.x, top.y + 0.06f, top.z, 0.1f, 0xFFFFF176.toInt(), 0xFFF9A825.toInt(), -0.15f)
++                sphere(add, top.x, top.y + 0.07f, top.z, 0.1f, 0xFFFFF176.toInt(), 0xFFF9A825.toInt(), -1f)
 +            }
 +            1 -> { // tulip: a closed cup
-+                petals(add, top, 3, 1.15f, 0.48f, 0.7f, 0xFFB71C1C.toInt(), 0xFFFF8A80.toInt())
-+                petals(add, top, 3, 1.28f, 0.5f, 0.7f, 0xFFC62828.toInt(), 0xFFFFAB91.toInt(), PI.toFloat() / 3f)
++                petals(add, top, 3, 1.38f, 0.56f, 0.55f, 0xFFB71C1C.toInt(), 0xFFFF8A80.toInt())
++                petals(add, top, 3, 1.48f, 0.6f, 0.55f, 0xFFC62828.toInt(), 0xFFFFAB91.toInt(), PI.toFloat() / 3f)
 +            }
 +            2 -> { // sunflower
 +                petals(add, top, 18, 0.12f, 0.5f, 0.26f, 0xFFF9A825.toInt(), 0xFFFFF176.toInt())
-+                sphere(add, top.x, top.y + 0.05f, top.z, 0.2f, 0xFF8D6E63.toInt(), 0xFF3E2723.toInt(), -0.2f)
++                sphere(add, top.x, top.y + 0.07f, top.z, 0.2f, 0xFF8D6E63.toInt(), 0xFF3E2723.toInt(), -1f)
 +            }
 +            3 -> { // cherry blossom
 +                petals(add, top, 5, 0.45f, 0.32f, 0.75f, 0xFFF48FB1.toInt(), 0xFFFCE4EC.toInt())
-+                sphere(add, top.x, top.y + 0.06f, top.z, 0.05f, 0xFFFFEB3B.toInt(), 0xFFE91E63.toInt(), -0.1f)
++                sphere(add, top.x, top.y + 0.07f, top.z, 0.05f, 0xFFFFEB3B.toInt(), 0xFFE91E63.toInt(), -1f)
 +            }
 +            4 -> { // lavender spike along the top of the stem
 +                for (i in 0 until 18) {
@@ -1175,7 +1175,7 @@ index 0000000..8be71d1
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/PomodoroEngine.kt b/app/src/main/java/org/torproject/android/timer/PomodoroEngine.kt
 new file mode 100644
-index 0000000..50bf1ed
+index 0000000..82840c1
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/PomodoroEngine.kt
 @@ -0,0 +1,267 @@
@@ -1253,7 +1253,7 @@ index 0000000..50bf1ed
 +            store.lastFocusMin = minutes
 +            if (natural) {
 +                // Finished without leaving: a random flower or fruit appears
-+                val bloom = java.util.Random().nextInt(Blooms.COUNT)
++                val bloom = store.drawBloom()
 +                store.curBloom = bloom
 +                store.addPlant(endAt, minutes, bloom, PlantState.BLOOMED, 1f, store.pomoSubjectId)
 +            } else {
@@ -1448,10 +1448,10 @@ index 0000000..50bf1ed
 +}
 diff --git a/app/src/main/java/org/torproject/android/timer/StudyStore.kt b/app/src/main/java/org/torproject/android/timer/StudyStore.kt
 new file mode 100644
-index 0000000..48cf9b7
+index 0000000..5dbcc38
 --- /dev/null
 +++ b/app/src/main/java/org/torproject/android/timer/StudyStore.kt
-@@ -0,0 +1,581 @@
+@@ -0,0 +1,601 @@
 +package org.torproject.android.timer
 +
 +import android.content.Context
@@ -1693,6 +1693,26 @@ index 0000000..48cf9b7
 +        )
 +        curColor = android.graphics.Color.HSVToColor(hsv)
 +        curBloom = -1
++    }
++
++    /**
++     * Draws the next flower or fruit from a shuffled bag of all 10, so every kind shows up
++     * once per 10 finished sessions and the same one never comes twice in a row.
++     */
++    fun drawBloom(): Int {
++        val r = java.util.Random()
++        val last = prefs.getInt("last_bloom", -1)
++        var bag = (prefs.getString("bloom_bag", "") ?: "").split(",").mapNotNull { it.toIntOrNull() }
++            .filter { it in 0 until Blooms.COUNT }.toMutableList()
++        if (bag.isEmpty()) bag = (0 until Blooms.COUNT).toMutableList()
++        val choices = bag.filter { it != last }.ifEmpty { bag }
++        val pick = choices[r.nextInt(choices.size)]
++        bag.remove(pick)
++        put {
++            putString("bloom_bag", bag.joinToString(","))
++            putInt("last_bloom", pick)
++        }
++        return pick
 +    }
 +
 +    fun addPlant(endMs: Long, minutes: Int, bloom: Int, state: Int, growth: Float, subjectId: Long) {
